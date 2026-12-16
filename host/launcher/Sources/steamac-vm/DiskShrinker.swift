@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -27,6 +28,14 @@ import Foundation
 /// headers and the file size disagree for a moment, which `GPT.readStrict` rejects; `GPT.read`
 /// then returns the table from the journal (`interruptedTable`). The journal header exists
 /// twice (alternating slots, sequence number, CRC), so a torn write cannot lose it.
+///
+/// Those sectors belong to the guest's disk: root in SteamOS can write a journal with valid CRCs.
+/// So the launcher honours a journal only when it began that operation itself: `begin` records
+/// it on the Mac (`Marker`, Application Support, which Options.shareRefusal never shares with the
+/// guest) before the journal header exists, and the record goes when the journal is cleared
+/// (finished or abandoned). A journal without a matching record is logged once and left alone:
+/// no resume, no shrink boot, no truncation, no `GPT.read` fallback. A new Shrink Disk the user
+/// starts on that disk replaces it.
 enum DiskShrinker {
     /// Slack kept above used bytes so journal/metadata still fit after resize2fs.
     static let slackBytes: UInt64 = 1 << 30  // 1 GiB
@@ -188,6 +197,121 @@ enum DiskShrinker {
         try point("clear-half")
         try GPT.pwriteAll(fd, zero, at: slotLBAs[latest] * 512)
         try syncDisk(fd, path)
+        // A crash before this leaves a record without a journal; `resume` drops it.
+        clearMarker(path: path)
+    }
+
+    // MARK: the launcher's record
+
+    /// What `begin` wrote, kept on the Mac: everything in the journal except the phase and the
+    /// sequence (which advance), the tables by SHA-256 (the journal's CRC is no authentication).
+    struct Marker: Codable, Equatable {
+        let path: String
+        let diskGUID: UUID
+        let homeGiB: Int
+        let homeFirstLBA: UInt64
+        let oldSectors: UInt64
+        let newSectors: UInt64
+        let tablesSHA256: String
+
+        init(_ j: Journal, path: String) {
+            self.path = DiskShrinker.canonicalPath(path)
+            diskGUID = j.diskGUID
+            homeGiB = j.homeGiB
+            homeFirstLBA = j.homeFirstLBA
+            oldSectors = j.oldSectors
+            newSectors = j.newSectors
+            tablesSHA256 = SHA256.hash(data: Data(j.primary + j.backup)).map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    /// One record per image path. Self-checks point this at a temporary directory.
+    nonisolated(unsafe) static var markerDirectory = AppBundle.appSupportDir + "/shrink-disk"
+
+    /// The real path (symbolic links resolved), so Settings, the command line and the boot's
+    /// disk list name one image the same way.
+    static func canonicalPath(_ path: String) -> String {
+        guard let real = realpath(path, nil) else { return (path as NSString).standardizingPath }
+        defer { free(real) }
+        return String(cString: real)
+    }
+
+    private static func markerFile(_ path: String) -> String {
+        let key = SHA256.hash(data: Data(canonicalPath(path).utf8)).map { String(format: "%02x", $0) }.joined()
+        return markerDirectory + "/" + key + ".json"
+    }
+
+    static func marker(path: String) -> Marker? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: markerFile(path))) else { return nil }
+        return try? JSONDecoder().decode(Marker.self, from: data)
+    }
+
+    /// Synced before the journal header that it authorizes is written.
+    static func recordMarker(_ j: Journal, path: String) throws {
+        try FileManager.default.createDirectory(atPath: markerDirectory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let file = markerFile(path)
+        let tmp = file + ".tmp"
+        let bytes = try [UInt8](JSONEncoder().encode(Marker(j, path: path)))
+        let fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw OptionError("\(tmp): \(String(cString: strerror(errno)))") }
+        do {
+            try GPT.pwriteAll(fd, bytes, at: 0)
+            try syncDisk(fd, tmp)
+        } catch {
+            close(fd)
+            unlink(tmp)
+            throw error
+        }
+        close(fd)
+        guard rename(tmp, file) == 0 else {
+            let message = String(cString: strerror(errno))
+            unlink(tmp)
+            throw OptionError("\(file): \(message)")
+        }
+        let dir = open(markerDirectory, O_RDONLY | O_CLOEXEC)
+        if dir >= 0 {
+            _ = fsync(dir)
+            close(dir)
+        }
+    }
+
+    static func clearMarker(path: String) {
+        unlink(markerFile(path))
+    }
+
+    private static let ignoredLock = NSLock()
+    nonisolated(unsafe) private static var ignoredPaths: Set<String> = []
+
+    /// The journal on the disk when this launcher began it, else nil (logged once per image).
+    static func authorizedJournal(fd: Int32, path: String) -> Journal? {
+        guard let j = readJournal(fd: fd) else { return nil }
+        guard marker(path: path) != Marker(j, path: path) else { return j }
+        ignoredLock.lock()
+        let first = ignoredPaths.insert(canonicalPath(path)).inserted
+        ignoredLock.unlock()
+        if first {
+            log("shrink-disk: \(path): ignoring a Shrink Disk journal this launcher did not start (no matching record in \(markerDirectory)); the disk is left as it is")
+        }
+        return nil
+    }
+
+    static func authorizedJournal(path: String) -> Journal? {
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        return authorizedJournal(fd: fd, path: path)
+    }
+
+    /// A record whose journal is gone: the launcher stopped between clearing the journal and
+    /// removing the record, or between writing the record and the journal header.
+    private static func dropStaleMarker(path: String) {
+        guard FileManager.default.fileExists(atPath: markerFile(path)),
+              let fd = try? DiskLock.lock(path, writable: true) else { return }
+        defer { close(fd) }
+        guard readJournal(fd: fd) == nil else { return }
+        clearMarker(path: path)
+        log("shrink-disk: \(path): removed the record of a Shrink Disk that is no longer on the disk")
     }
 
     /// Self-checks only: fail once at the named step to prove the operation survives it.
@@ -208,7 +332,8 @@ enum DiskShrinker {
 
     /// Write the journal (VM stopped, disk lock taken). Nothing else on the disk changes yet.
     private static func begin(_ r: Request, fd: Int32, allowGuestPass: Bool = true) throws -> Journal {
-        guard readJournal(fd: fd) == nil else {
+        let existing = readJournal(fd: fd)
+        if let existing, marker(path: r.path) == Marker(existing, path: r.path) {
             throw OptionError("an earlier Shrink Disk is unfinished; start SteamOS to finish it first",
                               localized: String(localized: "an earlier Shrink Disk is unfinished; start SteamOS to finish it first"))
         }
@@ -217,6 +342,13 @@ enum DiskShrinker {
         guard checked.diskGUID == r.diskGUID else { throw diskChanged }
         guard allowGuestPass || checked.filesystemFits else {
             throw OptionError("home must be clean and fit within \(r.homeGiB) GiB; use Settings → Advanced → Shrink Disk… for the one-shot shrink boot")
+        }
+        if existing != nil {
+            // Not one this launcher began (written in the guest, or its record is gone): the
+            // user's new operation replaces it. Both slots go, or a higher sequence would win.
+            log("shrink-disk: \(r.path): replacing a Shrink Disk journal this launcher did not start")
+            for lba in slotLBAs { try GPT.pwriteAll(fd, [UInt8](repeating: 0, count: 512), at: lba * 512) }
+            try syncDisk(fd, r.path)
         }
         let homeIdx = table.entries.count - 1
         let home = table.entries[homeIdx]
@@ -240,6 +372,9 @@ enum DiskShrinker {
         try GPT.pwriteAll(fd, journal.backup, at: backupLBA * 512)
         try syncDisk(fd, r.path)
         try point("begin-blobs")
+        // The record before the header: a journal on the disk never lacks one by our doing.
+        try recordMarker(journal, path: r.path)
+        try point("begin-marker")
         try writeSlot(journal, fd: fd, path: r.path)
         return journal
     }
@@ -364,8 +499,9 @@ enum DiskShrinker {
     // MARK: launcher start
 
     /// Called with the VM stopped before every boot: adopt a queued request, then continue an
-    /// operation found on any writable disk. `.guestPass` means this boot must be the one-shot
-    /// shrink boot (`attachPending` adds its flags in the VM process).
+    /// operation this launcher began on any writable disk (`authorizedJournal`). `.guestPass`
+    /// means this boot must be the one-shot shrink boot (`attachPending` adds its flags in the VM
+    /// process).
     static func resume(runDir: String, disks: [DiskSpec]) throws -> Outcome {
         let writable = disks.filter { !$0.readOnly }
         if let queued = pending(runDir: runDir) {
@@ -381,10 +517,14 @@ enum DiskShrinker {
         var outcome = Outcome.idle
         for disk in writable {
             // Most starts have no operation: look first, lock only a disk that carries a journal.
-            guard readJournal(path: disk.path) != nil else { continue }
+            guard readJournal(path: disk.path) != nil else {
+                dropStaleMarker(path: disk.path)
+                continue
+            }
+            guard authorizedJournal(path: disk.path) != nil else { continue }
             let fd = try DiskLock.lock(disk.path, writable: true)
             defer { close(fd) }
-            guard let journal = readJournal(fd: fd) else { continue }
+            guard let journal = authorizedJournal(fd: fd, path: disk.path) else { continue }
             log("shrink-disk: continuing the operation on \(disk.path) (phase \(journal.phase == .filesystem ? "filesystem" : "partition table"), home \(journal.homeGiB) GiB)")
             outcome = try finish(journal, fd: fd, path: disk.path)
             if outcome == .guestPass {
@@ -406,11 +546,23 @@ enum DiskShrinker {
         reason.hasPrefix(repairRequiredPrefix) ? String(reason.dropFirst(repairRequiredPrefix.count)) : reason
     }
 
+    /// The VM process's `shrink-result` ("done" | "failed <reason>") for the supervisor. Its
+    /// reason is guest text that BootProgress already bounded; bound it again here (first 4 KiB,
+    /// no control characters, a little above `fatalReasonLimit` so a bounded reason passes
+    /// unchanged) so the alert and the log never depend on that.
+    static func readResult(path: String) -> String? {
+        guard let handle = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 4096) else { return nil }
+        return BootProgress.fatalReason(Substring(String(decoding: data, as: UTF8.self)),
+                                        limit: BootProgress.fatalReasonLimit + 64)
+    }
+
     static func finishGuestPass(disks: [DiskSpec], checkedByGuest: Bool, failure: String?) throws -> Outcome {
         guard let disk = disks.first, !disk.readOnly else { throw diskChanged }
         let fd = try DiskLock.lock(disk.path, writable: true)
         defer { close(fd) }
-        guard var journal = readJournal(fd: fd), journal.phase != .partitionTable else { throw diskChanged }
+        guard var journal = authorizedJournal(fd: fd, path: disk.path), journal.phase != .partitionTable else { throw diskChanged }
         if checkedByGuest, try finish(journal, fd: fd, path: disk.path, checkedByGuest: true) == .completed { return .completed }
         let home = try originalHome(journal, fd: fd, path: disk.path)
         let safe = (try? Ext4Probe.read(fd: fd, path: disk.path, partitionOffset: home.firstLBA * 512))
@@ -434,7 +586,7 @@ enum DiskShrinker {
     /// Only the supervisor can authorize a one-shot boot, after checking the journal and GPT.
     static func attachPending(_ o: inout Options) throws {
         guard let disk = o.disks.first, !disk.readOnly,
-              let journal = readJournal(path: disk.path), journal.phase != .partitionTable else { throw diskChanged }
+              let journal = authorizedJournal(path: disk.path), journal.phase != .partitionTable else { throw diskChanged }
         guard let home = try plannedTable(journal).entries.last else { throw diskChanged }
         // initramfs uses the last occurrence before "--"; the journal owns both switches.
         var words = o.cmdline.split(separator: " ")
@@ -446,13 +598,14 @@ enum DiskShrinker {
     }
 
     /// `GPT.read` of an image caught between the truncation and the primary GPT: the table the
-    /// journal is finishing, only while the file has one of the two sizes of the operation.
+    /// journal is finishing, only while the file has one of the two sizes of the operation and
+    /// only for an operation this launcher began.
     static func interruptedTable(path: String) -> GPT? {
         let fd = open(path, O_RDONLY)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var st = stat()
-        guard fstat(fd, &st) == 0, let j = readJournal(fd: fd), j.phase == .partitionTable,
+        guard fstat(fd, &st) == 0, let j = authorizedJournal(fd: fd, path: path), j.phase == .partitionTable,
               UInt64(st.st_size) == j.oldSectors * 512 || UInt64(st.st_size) == j.newSectors * 512 else { return nil }
         return try? plannedTable(j)
     }
@@ -481,6 +634,42 @@ enum DiskShrinker {
         success.onShrink = progress.onShrink
         success.consoleLine("steamac-shrink: done 8")
         check(results.last == "done" && success.state.stageId == "shrink", "console success is parsed without leaving the protected stage")
+        // The shrink boot runs the guest's own e2fsck/resize2fs as root: its failure line is guest
+        // text on either channel, bounded before the overlay, shrink-result, the alert and the log.
+        func bounded(_ text: String) -> Bool {
+            text.count < BootProgress.fatalReasonLimit + 40
+                && !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+        }
+        let noisy = String(repeating: "y\u{7}\u{1b}[2J\u{0}", count: 100_000)
+        for console in [false, true] {
+            let hostile = BootProgress(shrinking: true)
+            var reported: String?
+            hostile.onShrink = { _, reason in reported = reason }
+            if console {
+                hostile.consoleLine("[ 9.87] steamac-shrink: failed needs-repair: " + noisy)
+            } else {
+                hostile.guestLine("shrink failed needs-repair: " + noisy)
+            }
+            check(reported.map { $0.hasPrefix(repairRequiredPrefix) && bounded($0) } == true && bounded(hostile.state.detail)
+                  && !hostile.state.detail.hasPrefix(repairRequiredPrefix),
+                  "a long guest shrink reason (\(console ? "console" : "fx.progress")) is cut and has no control characters")
+        }
+        let resultFile = NSTemporaryDirectory() + "steamac-shrink-result-\(getpid())"
+        defer { unlink(resultFile) }
+        do {
+            var reported = ""
+            let hostile = BootProgress(shrinking: true)
+            hostile.onShrink = { _, reason in reported = reason }
+            hostile.guestLine("shrink failed " + String(repeating: "z", count: 600_000))
+            try Data("failed \(reported)".utf8).write(to: URL(fileURLWithPath: resultFile))
+            check(readResult(path: resultFile) == "failed \(reported)", "a bounded reason passes the supervisor unchanged")
+            try Data(("failed " + noisy).utf8).write(to: URL(fileURLWithPath: resultFile))
+            check(readResult(path: resultFile).map(bounded) == true, "the supervisor bounds shrink-result itself")
+            try Data("done".utf8).write(to: URL(fileURLWithPath: resultFile))
+            check(readResult(path: resultFile) == "done", "shrink-result done is read as is")
+        } catch {
+            failures.append("disk shrink: shrink-result fixture: \(error)")
+        }
 
         // Sparse SteamOS GPT (16 GiB home) + synthetic ext4 superblock in home.
         let table = DiskLayout.table(homeGiB: 16)
@@ -490,6 +679,10 @@ enum DiskShrinker {
         let run = NSTemporaryDirectory() + "steamac-shrink-run-\(getpid())"
         defer { unlink(tmp); try? FileManager.default.removeItem(atPath: run) }
         let disks = [DiskSpec(path: tmp, readOnly: false)]
+        // The launcher's records of the operations it began go to the run fixture, not the user's.
+        let savedMarkerDirectory = markerDirectory
+        markerDirectory = run + "/markers"
+        defer { markerDirectory = savedMarkerDirectory }
 
         /// A fresh 16 GiB-home image whose ext4 has `blocks` 4 KiB blocks, `free` of them free.
         func makeImage(blocks: UInt64 = 1_048_576, free: UInt64 = 524_288, state: UInt16 = 1, is64Bit: Bool = true) throws {
@@ -701,6 +894,7 @@ enum DiskShrinker {
                   "safe guest failure allows normal boot")
             let abandoned = try GPT.readStrict(path: tmp)
             check(readJournal(path: tmp) == nil && abandoned == table, "abandon clears the journal, the table is unchanged")
+            check(marker(path: tmp) == nil, "abandon removes the launcher's record")
             try makeImage(blocks: 4_194_304, free: 4_000_000)
             _ = try apply(try request(path: tmp, homeGiB: 8))
             try withImage { try setSuper($0, blocks: 1_048_576, free: 524_288) }
@@ -711,6 +905,81 @@ enum DiskShrinker {
             check(try resume(runDir: run, disks: disks) == .guestPass, "filesystem size alone cannot advance a failed fsck")
             check(try finishGuestPass(disks: disks, checkedByGuest: true, failure: nil) == .completed,
                   "a verified guest retry can finally complete the shrink")
+            check(marker(path: tmp) == nil, "completion removes the launcher's record")
+
+            // Root in the guest can write LBA 40-108 with valid CRCs: only a journal this launcher
+            // began (its record on the Mac matches) is honoured.
+            try makeImage(blocks: 4_194_304, free: 4_000_000)
+            check(try apply(try request(path: tmp, homeGiB: 8)) == .guestPass, "a recorded shrink starts")
+            let started = readJournal(path: tmp)
+            check(started != nil && marker(path: tmp) == Marker(started!, path: tmp) && authorizedJournal(path: tmp) == started,
+                  "beginning a shrink records it on the Mac")
+            clearMarker(path: tmp)
+            check(try resume(runDir: run, disks: disks) == .idle, "a journal without the launcher's record forces no shrink boot")
+            check(try readJournal(path: tmp) == started && fileSize() == table.sectors * 512 && GPT.readStrict(path: tmp) == table,
+                  "a journal without the launcher's record is left untouched")
+            var unrecorded = Options()
+            unrecorded.disks = disks
+            unrecorded.cmdline = "steamac.slot=A"
+            check(throwsError { try attachPending(&unrecorded) } && unrecorded.cmdline == "steamac.slot=A",
+                  "no shrink boot flags for a journal without the launcher's record")
+            check(throwsError { _ = try finishGuestPass(disks: disks, checkedByGuest: true, failure: nil) } && readJournal(path: tmp) == started,
+                  "a guest pass result does not act on a journal without the launcher's record")
+            try recordMarker(started!, path: tmp)
+            check(try resume(runDir: run, disks: disks) == .guestPass, "the same journal with the launcher's record resumes")
+            try withImage { try setSuper($0, blocks: 2_097_152, free: 2_000_000, state: 1) }
+            check(try resume(runDir: run, disks: disks) == .completed && marker(path: tmp) == nil,
+                  "a recorded shrink finishes and its record goes")
+
+            // A record for other parameters (another target) does not authorize the journal.
+            try makeImage(blocks: 4_194_304, free: 4_000_000)
+            _ = try apply(try request(path: tmp, homeGiB: 8))
+            let recorded = readJournal(path: tmp)!
+            let other = Journal(phase: recorded.phase, sequence: recorded.sequence, homeGiB: 12, diskGUID: recorded.diskGUID,
+                                homeFirstLBA: recorded.homeFirstLBA, oldSectors: recorded.oldSectors,
+                                newSectors: recorded.newSectors, primary: recorded.primary, backup: recorded.backup)
+            try recordMarker(other, path: tmp)
+            check(try resume(runDir: run, disks: disks) == .idle && readJournal(path: tmp) != nil, "a record must match the journal exactly")
+
+            // Interrupted between truncation and primary GPT: without the record, GPT.read does
+            // not take the journal's table and nothing is finished; with it, resume finishes.
+            try makeImage(blocks: 1_048_576, free: 524_288)
+            failAt = "complete-truncate"
+            _ = try? apply(try request(path: tmp, homeGiB: 8))
+            let truncated = readJournal(path: tmp)
+            check(truncated?.phase == .partitionTable, "fixture: interrupted in the partition-table phase")
+            clearMarker(path: tmp)
+            check(throwsError { _ = try GPT.read(path: tmp) }, "GPT.read ignores the table of a journal without the launcher's record")
+            check(try resume(runDir: run, disks: disks) == .idle && readJournal(path: tmp) == truncated
+                  && fileSize() == (truncated?.newSectors ?? 0) * 512,
+                  "an unrecorded partition-table journal is not finished")
+            if let truncated { try recordMarker(truncated, path: tmp) }
+            check(try GPT.read(path: tmp).sectors == truncated?.newSectors, "with the record, GPT.read returns the journal's table")
+            check(try resume(runDir: run, disks: disks) == .completed && readJournal(path: tmp) == nil && marker(path: tmp) == nil,
+                  "with the record, the interrupted shrink finishes")
+
+            // A forged journal (higher sequence, no record): the user's own Shrink Disk replaces it.
+            try makeImage(blocks: 4_194_304, free: 4_000_000)
+            _ = try apply(try request(path: tmp, homeGiB: 8))
+            try withImage { fd in
+                var forged = readJournal(fd: fd)!
+                forged.sequence = 8
+                try writeSlot(forged, fd: fd, path: tmp)
+            }
+            clearMarker(path: tmp)
+            check(try resume(runDir: run, disks: disks) == .idle, "a forged journal is ignored")
+            check(try apply(try request(path: tmp, homeGiB: 12)) == .guestPass, "the user's new shrink replaces a forged journal")
+            check(readJournal(path: tmp)?.homeGiB == 12 && readJournal(path: tmp)?.sequence == 1 && authorizedJournal(path: tmp) != nil,
+                  "only the new, recorded journal is on the disk")
+            check(try finishGuestPass(disks: disks, checkedByGuest: false, failure: "target too small") == .idle
+                  && marker(path: tmp) == nil, "abandoning the replacement clears journal and record")
+
+            // Crash between the record and the journal header: the next start drops the record.
+            try makeImage(blocks: 4_194_304, free: 4_000_000)
+            failAt = "begin-marker"
+            check(throwsError { _ = try apply(try request(path: tmp, homeGiB: 8)) } && marker(path: tmp) != nil
+                  && readJournal(path: tmp) == nil, "injected failure at begin-marker leaves a record without a journal")
+            check(try resume(runDir: run, disks: disks) == .idle && marker(path: tmp) == nil, "a record without a journal is dropped")
 
             // Queue while the VM runs: only the request is stored; resume puts the journal on the disk.
             try makeImage(blocks: 1_048_576, free: 524_288)

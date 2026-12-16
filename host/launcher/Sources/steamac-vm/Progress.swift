@@ -59,16 +59,16 @@ struct GuestCursorReport {
 /// (host-side stages, shutdown detection) and with fx.progress lines from the guest agent.
 /// All methods run on the main thread.
 final class BootProgress {
-    /// The initramfs's FATAL reasons are one short sentence. The console line is guest text (up to
-    /// 512 KiB, LineSplitter) shown in the failure sheet and logged: control characters removed,
-    /// cut to `fatalReasonLimit` characters.
+    /// The initramfs's FATAL and shrink-failure reasons are one short sentence. The console line
+    /// (and an fx.progress line) is guest text (up to 512 KiB, LineSplitter) shown in the failure
+    /// sheet or alert and logged: control characters removed, cut to `limit` characters.
     static let fatalReasonLimit = 300
 
-    static func fatalReason(_ text: Substring) -> String {
+    static func fatalReason(_ text: Substring, limit: Int = BootProgress.fatalReasonLimit) -> String {
         let printable = String(String.UnicodeScalarView(text.unicodeScalars.filter {
             !CharacterSet.controlCharacters.contains($0)
         }))
-        return guestSnippet(printable.trimmingCharacters(in: .whitespaces), limit: fatalReasonLimit)
+        return guestSnippet(printable.trimmingCharacters(in: .whitespaces), limit: limit)
     }
 
     /// Overall-bar segment for each stage: (start, weight) in percent.
@@ -379,12 +379,15 @@ final class BootProgress {
     }
 
     /// "done <GiB>" | "failed <reason>". Neither authorizes a GPT write; the host probes ext4.
+    /// The reason is guest text (the shrink boot runs e2fsck/resize2fs from the guest's rootfs as
+    /// root): bounded like a FATAL reason before the overlay, `onShrink` (shrink-result, log) and
+    /// the supervisor's alert see it.
     private func shrinkLine(_ rest: String) {
         let parts = rest.split(separator: " ", maxSplits: 1)
         guard !sawShrinkResult, let word = parts.first, word == "done" || word == "failed" else { return }
         sawShrinkResult = true
         let ok = word == "done"
-        let reason = !ok && parts.count == 2 ? String(parts[1]) : ""
+        let reason = !ok && parts.count == 2 ? BootProgress.fatalReason(parts[1]) : ""
         var s = state
         if ok {
             s.title = String(localized: "Finishing disk shrink…")

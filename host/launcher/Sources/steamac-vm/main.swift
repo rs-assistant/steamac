@@ -161,6 +161,13 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     }
 
     func requestShutdown(force: Bool = false) {
+        // Force quit stays possible during the shrink boot (Ctrl+] twice, the menu after its
+        // confirmation): the journal on the disk survives it, and the supervisor cancels the
+        // shrink when home is still safe at its old size (Supervisor.run).
+        if force && shrinkingHome {
+            log("shrink-disk: force quit during the shrink boot")
+            forceQuit()
+        }
         guard requireShrinkFinished() else { return }
         CrashReporting.noteUserExit()
         if let at = requestedAt {
@@ -304,7 +311,20 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     }
     @objc func menuShutdown() { requestShutdown() }
     @objc func menuRestart() { requestRestart() }
-    @objc func menuForceQuit() { requestShutdown(force: true) }
+    @objc func menuForceQuit() {
+        if shrinkingHome {
+            // A shrink boot runs e2fsck/resize2fs from the guest's rootfs: if that hangs, this is
+            // the way out. Stopping a resize midway is a power cut for home, so ask first.
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = String(localized: "Force quit while the disk is shrinking?")
+            alert.informativeText = String(localized: "Only do this if the shrink seems stuck. If home is still safe at its old size, the shrink is cancelled. If the filesystem was in the middle of resizing, the next start runs the shrink boot again to check and repair home, and files can be lost.")
+            alert.addButton(withTitle: String(localized: "Force Quit"))
+            alert.addButton(withTitle: String(localized: "Cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        requestShutdown(force: true)
+    }
     @objc func menuFullscreen() { window?.window.toggleFullScreen(nil) }
     @objc func menuGrab() { window?.grabPointer() }
     @objc func menuOverlay() { window?.toggleOverlay() }
@@ -317,7 +337,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
 extension Lifecycle: NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if shrinkingHome, let action = item.action,
-           [#selector(menuShutdown), #selector(menuRestart), #selector(menuForceQuit),
+           [#selector(menuShutdown), #selector(menuRestart),
             #selector(menuSuspend), #selector(menuSettings), #selector(menuCheckForUpdates)].contains(action) {
             return false
         }

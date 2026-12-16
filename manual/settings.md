@@ -89,8 +89,13 @@ SteamOS stopped, or after it has shut down for **Shrink and Restart**, a one-sho
 `steamac.shrink-home=N` + `steamac.slot=stop` runs `e2fsck` and `resize2fs` from the rootfs on
 unmounted home, then powers off. The launcher then rewrites the partition table and truncates the
 image. If the filesystem is clean and already fits, the launcher finishes without the one-shot
-boot. While that boot is running, the launcher refuses quit, restart and updates. The recovery
-journal uses sectors 40–108, so the first partition must start at sector 109 or later.
+boot. While that boot is running, the launcher refuses quit, restart and updates; **Force Quit**
+(after a confirmation) is the way out if it hangs: the shrink is cancelled when home is still safe
+at its old size, otherwise the next start repeats the shrink boot. The recovery journal uses
+sectors 40–108, so the first partition must start at sector 109 or later. The launcher records
+each shrink it starts in its Application Support folder and only continues a journal it started;
+a journal on the disk without that record (for example one written from inside SteamOS) is
+logged and left alone, and a new Shrink Disk replaces it.
 After an interruption `e2fsck` can try to repair and resume the shrink; that is not guaranteed,
 so back up the image first. If the shrink fails and home is safe to mount, SteamOS starts with
 the original partition table. If home still needs repair, the launcher keeps the journal and

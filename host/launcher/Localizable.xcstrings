@@ -3506,6 +3506,38 @@
         }
       }
     },
+    "Force Quit cancelled the shrink. The disk keeps its size and partition table." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Принудительное завершение отменило уменьшение. Размер диска и таблица разделов не изменились."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "强制退出已取消缩小。磁盘保持原有大小和分区表。"
+          }
+        }
+      }
+    },
+    "Force quit while the disk is shrinking?" : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Принудительно завершить во время уменьшения диска?"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "要在缩小磁盘期间强制退出吗？"
+          }
+        }
+      }
+    },
     "Forget this game" : {
       "localizations" : {
         "ru" : {
@@ -5481,6 +5513,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "打开统计页面"
+          }
+        }
+      }
+    },
+    "Only do this if the shrink seems stuck. If home is still safe at its old size, the shrink is cancelled. If the filesystem was in the middle of resizing, the next start runs the shrink boot again to check and repair home, and files can be lost." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Делайте это, только если уменьшение, похоже, зависло. Если home в прежнем размере ещё можно безопасно смонтировать, уменьшение отменяется. Если файловая система была в процессе изменения размера, при следующем запуске загрузка для уменьшения повторится, чтобы проверить и восстановить home, и файлы могут быть потеряны."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "仅在缩小似乎卡住时这样做。若 home 在原大小下仍可安全挂载，缩小会被取消。若文件系统正在调整大小，下次启动会再次运行缩小启动来检查并修复 home，文件可能会丢失。"
           }
         }
       }

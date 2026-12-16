@@ -144,7 +144,8 @@ struct GPT: Equatable {
     /// Read and validate the table of a disk image (see `readStrict`). A Shrink Disk interrupted
     /// between its partition-table writes and the truncation cannot satisfy `readStrict` (the
     /// headers and the file size disagree for a moment); its journal on the disk then names the
-    /// table the operation is finishing, which is returned instead (`DiskShrinker`).
+    /// table the operation is finishing, which is returned instead (`DiskShrinker`), but only for
+    /// an operation this launcher began (the guest can write those sectors too).
     static func read(path: String) throws -> GPT {
         do {
             return try readStrict(path: path)

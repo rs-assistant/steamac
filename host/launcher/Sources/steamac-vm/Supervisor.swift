@@ -238,15 +238,22 @@ enum Supervisor {
 
             // Do not take any reboot/update marker from the one-shot VM. Complete or safely
             // cancel the operation first. Unexpected termination leaves the on-disk journal.
-            if shrinkBoot && status == 0 {
-                let result = try? String(contentsOfFile: shrinkResult, encoding: .utf8)
+            // Force Quit (the way out of a shrink boot that hangs) is handled like a failed pass:
+            // the shrink is cancelled when home is still safe at its old size, else the journal
+            // stays for the next start; either way the launcher then exits.
+            let shrinkForceQuit = status == CrashReporting.forceQuitStatus
+            if shrinkBoot && (status == 0 || shrinkForceQuit) {
+                // Guest text (the reason): DiskShrinker.readResult bounds it for the alert and log.
+                let result = DiskShrinker.readResult(path: shrinkResult)
                 try? FileManager.default.removeItem(atPath: shrinkResult)
                 let failure = result.flatMap { $0.hasPrefix("failed ") ? String($0.dropFirst("failed ".count)) : nil }
                 let reason = failure.map(DiskShrinker.displayFailure)
                 do {
                     if try DiskShrinker.finishGuestPass(disks: o.disks, checkedByGuest: result == "done", failure: failure) == .idle {
-                        let detail = reason.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "The shrink boot finished without fitting the filesystem to the chosen size. Check the log, free space inside SteamOS, or try again.")
-                        log("shrink-disk: \(detail); starting SteamOS with the original partition table")
+                        let detail = shrinkForceQuit
+                            ? String(localized: "Force Quit cancelled the shrink. The disk keeps its size and partition table.")
+                            : (reason.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "The shrink boot finished without fitting the filesystem to the chosen size. Check the log, free space inside SteamOS, or try again."))
+                        log("shrink-disk: \(detail); \(shrinkForceQuit ? "force quit" : "starting SteamOS with the original partition table")")
                         MainActor.assumeIsolated {
                             AppBundle.alertIfLaunchedFromFinder("SteamOS disk could not be shrunk", detail)
                         }
@@ -259,6 +266,10 @@ enum Supervisor {
                     }
                     cleanup()
                     exit(1)
+                }
+                if shrinkForceQuit {
+                    cleanup()
+                    exit(status)
                 }
                 boot += 1
                 continue
