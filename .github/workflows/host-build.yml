@@ -1,5 +1,6 @@
 # Full macOS host stack on a GitHub-hosted Apple silicon Mac (macos-26): MoltenVK, libepoxy,
-# virglrenderer, libkrun and the launcher (the steps of ./build.sh host), then the launcher's
+# virglrenderer (Venus only: GPTK's Neptune worker and D3DMetal adapter are opt-in, STEAMAC_GPTK=1,
+# and not built here), libkrun, the shader store and the launcher (the steps of ./build.sh host), then the launcher's
 # selftests that need no guest, then KosmicKrisp (optional step: its failure is reported but does
 # not fail the job). The runner is a VM with Apple's
 # paravirtual GPU and no nested virtualization: SteamOS does not boot here, and probes that need a
@@ -73,6 +74,8 @@ jobs:
         run: host/virglrenderer/build.sh
       - name: libkrun
         run: host/libkrun/build.sh
+      - name: Shader store
+        run: host/shader-store/build.sh
       - name: Launcher
         run: host/launcher/build.sh
 
