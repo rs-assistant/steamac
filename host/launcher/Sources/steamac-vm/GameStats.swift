@@ -352,6 +352,10 @@ struct LogLimit {
     private var lastAt = -CFTimeInterval.infinity
     private var dropped = 0
 
+    /// Explicit: with private stored properties the memberwise initializer is private too, and
+    /// FrameMeter (another type) creates one.
+    init(every: CFTimeInterval) { self.every = every }
+
     mutating func allow(at now: CFTimeInterval) -> Int? {
         guard now - lastAt >= every else { dropped += 1; return nil }
         defer { lastAt = now; dropped = 0 }
