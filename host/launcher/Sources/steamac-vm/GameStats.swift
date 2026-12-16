@@ -365,6 +365,8 @@ struct LogLimit {
 enum WmtrFrameFeed {
     private static var source: DispatchSourceRead?
     private static var pending = Data()
+    /// Bytes kept while waiting for a newline (FIFO input from any process of this user).
+    static let maxLine = 4096
 
     static func start(in runDir: String) {
         guard source == nil, getenv("WMTR_FRAMES") == nil else { return }
@@ -384,11 +386,13 @@ enum WmtrFrameFeed {
                 let n = read(fd, &buf, buf.count)
                 if n <= 0 { break }
                 pending.append(contentsOf: buf[0..<n])
-            }
-            while let nl = pending.firstIndex(of: UInt8(ascii: "\n")) {
-                let line = pending[pending.startIndex..<nl]
-                pending.removeSubrange(pending.startIndex...nl)
-                if let t = WmtrFrameFeed.timestamp(line) { FrameMeter.wmtrPresented(at: t) }
+                while let nl = pending.firstIndex(of: UInt8(ascii: "\n")) {
+                    let line = pending[pending.startIndex..<nl]
+                    pending.removeSubrange(pending.startIndex...nl)
+                    if let t = WmtrFrameFeed.timestamp(line) { FrameMeter.wmtrPresented(at: t) }
+                }
+                // wmtr's lines are a few dozen bytes: a longer run without a newline is not one.
+                if pending.count > WmtrFrameFeed.maxLine { pending.removeAll() }
             }
         }
         s.setCancelHandler { close(fd); if keep >= 0 { close(keep) } }

@@ -56,8 +56,15 @@ wmtr_store_available(void) {
 }
 @end
 
+/* The guest's key and path pointers are resolved to the request payload, which has 4 KiB of
+ * zero slack after it, but their lengths are the guest's: keep every read within that slack.
+ * The store refuses keys longer than STORE_KEY_MAX anyway. */
+#define STORE_KEY_MAX 4096
+
 static NSData *
 store_key(WmtrStoreCache *cache, const void *key, uint64_t key_length) {
+  if (!key || key_length > STORE_KEY_MAX - cache->prefix.length)
+    return nil;
   NSMutableData *k = [NSMutableData dataWithData:cache->prefix];
   [k appendBytes:key length:key_length];
   return k;
@@ -76,7 +83,11 @@ wmtr_store_cache_call(unsigned call, void *params) {
     for (int i = 0; i < 8; i++)
       version[i] = (uint8_t)(p->version >> (8 * i));
     NSMutableData *prefix = [NSMutableData dataWithBytes:version length:sizeof(version)];
-    [prefix appendBytes:path length:strlen(path) + 1];
+    size_t path_length = strnlen(path, STORE_KEY_MAX / 2);
+    if (path_length == STORE_KEY_MAX / 2)
+      return false;
+    [prefix appendBytes:path length:path_length];
+    [prefix appendBytes:"" length:1];
     WmtrStoreCache *cache = [[WmtrStoreCache alloc] init];
     cache->prefix = [prefix retain];
     p->ret_cache = (obj_handle_t)cache;
@@ -90,6 +101,8 @@ wmtr_store_cache_call(unsigned call, void *params) {
     p->ret_data = 0;
     @autoreleasepool {
       NSData *key = store_key(cache, p->key.ptr, p->key_length);
+      if (!key)
+        return true;
       uint8_t *value = NULL;
       size_t len = 0;
       if (store.get(STORE_NAMESPACE, key.bytes, key.length, &value, &len) == 1) {
@@ -110,6 +123,8 @@ wmtr_store_cache_call(unsigned call, void *params) {
       return true;
     @autoreleasepool {
       NSData *key = store_key(cache, p->key.ptr, p->key_length);
+      if (!key)
+        return true;
       const void *bytes = NULL;
       size_t len = 0;
       dispatch_data_t flat = dispatch_data_create_map(value, &bytes, &len);

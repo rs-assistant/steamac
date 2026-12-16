@@ -160,6 +160,14 @@ fn corrupt_file_is_a_miss_and_is_removed() {
     fs::write(&file, b"short").unwrap();
     assert_eq!(s.get("ns", b"t").unwrap(), None);
     assert_eq!(s.stats().corrupt, 2);
+    // and a file grown past the entry's size: refused before it is read
+    s.flush();
+    s.put("ns", b"g", &value(INLINE_MAX + 100, 9)).unwrap();
+    s.flush();
+    let file = fs::read_dir(dir.path().join("blobs")).unwrap().next().unwrap().unwrap().path();
+    fs::write(&file, value(INLINE_MAX + 100 + 4096, 9)).unwrap();
+    assert_eq!(s.get("ns", b"g").unwrap(), None);
+    assert_eq!(s.stats().corrupt, 3);
 }
 
 #[test]

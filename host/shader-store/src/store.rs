@@ -445,8 +445,8 @@ impl Store {
             return Ok(None);
         };
         let value = if in_file {
-            match fs::read(self.shared.blob_path(id)) {
-                Ok(v) => Some(v),
+            match read_blob(&self.shared.blob_path(id), size) {
+                Ok(v) => v,
                 // Removed after a commit this read's snapshot predates (an overwrite, eviction or
                 // clear) or by hand: a miss, not damage; open removes rows whose file is gone
                 Err(_) => {
@@ -842,6 +842,21 @@ fn delete(tx: &rusqlite::Transaction, shared: &Shared, files: &mut Files, id: i6
     shared.bytes.fetch_sub((size as u64).min(shared.bytes.load(Ordering::Relaxed)), Ordering::Relaxed);
     shared.entries.fetch_sub(1u64.min(shared.entries.load(Ordering::Relaxed)), Ordering::Relaxed);
     Ok(())
+}
+
+/// A blob file's bytes, read only when its length is the row's `size` (else None: damaged, and
+/// the caller drops the entry). The file is checked before it is read, so a blob replaced in the
+/// cache directory cannot make a lookup allocate more than the entry it stands for.
+fn read_blob(path: &std::path::Path, size: i64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if size < 0 || len != size as u64 {
+        return Ok(None);
+    }
+    let mut v = Vec::with_capacity(len as usize);
+    file.take(len).read_to_end(&mut v)?;
+    Ok(Some(v))
 }
 
 #[cfg(test)]
