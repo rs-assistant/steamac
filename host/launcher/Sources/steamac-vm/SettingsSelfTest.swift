@@ -4,7 +4,7 @@ import SwiftUI
 /// `--selftest-settings [--selftest-out DIR]`: open the Settings window without a VM, write
 /// DIR/settings-<tab>.png for every tab (command-line overrides of this run are shown as in a
 /// real run), then DIR/settings-create-disk.png of the "Create New Disk…" window,
-/// DIR/settings-first-run.png of the first-run alert, DIR/settings-what-is-sent.png (the crash
+/// DIR/settings-first-run*.png of the first-run setup assistant's steps, DIR/settings-what-is-sent.png (the crash
 /// reports popover), DIR/settings-display-presets.png (window size popup open; screen capture),
 /// DIR/settings-display-custom.png (Custom… fields) and DIR/settings-advanced-custom.png (custom VM
 /// size with its warnings), and check that each capture has content.
@@ -29,6 +29,18 @@ enum SettingsSelfTest {
         var failures: [String] = []
         func check(_ ok: Bool, _ name: String) {
             if !ok { failures.append("shared library: \(name)") }
+        }
+        settings.metalHUD = true
+        if MetalHUD.disableAfterCrash(frames: ["Metal MTLDispatchListApply + 52"], settings: settings)
+            || !LauncherSettings().metalHUD {
+            failures.append("HUD: unrelated Metal crash changed the next boot")
+        }
+        for frame in ["libMTLHud.dylib + 0x134", "libMTLHud.dylib __HUDUIDrawFrames_block_invoke_2 + 92"] {
+            settings.metalHUD = true
+            if !MetalHUD.disableAfterCrash(frames: ["libsystem_c.dylib abort + 148", frame], settings: settings)
+                || LauncherSettings().metalHUD {
+                failures.append("HUD: crashing completion handler would be reinstalled")
+            }
         }
         check(settings.sharedLibrary && Options().shareLibrary, "default is on")
         check(LauncherSettings.Key.sharedLibrary.nextStart, "key applies on next start")
@@ -221,6 +233,47 @@ enum SettingsSelfTest {
         return failures
     }
 
+    private static func gptkSelfCheck() -> [String] {
+        let domain = "es.fxgam.steamac.selftest-gptk-\(UUID().uuidString)"
+        let previous = getenv("STEAMAC_DEFAULTS_DOMAIN").map { String(cString: $0) }
+        setenv("STEAMAC_DEFAULTS_DOMAIN", domain, 1)
+        let settings = LauncherSettings()
+        defer {
+            settings.defaults.removePersistentDomain(forName: domain)
+            if let previous { setenv("STEAMAC_DEFAULTS_DOMAIN", previous, 1) }
+            else { unsetenv("STEAMAC_DEFAULTS_DOMAIN") }
+        }
+        let missing = NSTemporaryDirectory() + "Missing GPTK \(UUID().uuidString)/D3DMetal.framework"
+        let base = ["steamac-vm", "--kernel", "/dev/null", "--disk", "/dev/null", "--no-ssh",
+                    "--headless", "--frame-dump", "/dev/null", "--vulkan-driver", "moltenvk"]
+        var failures: [String] = []
+        func check(_ ok: Bool, _ name: String) {
+            if !ok { failures.append("GPTK: \(name)") }
+        }
+        do {
+            settings.noteBoot(overrides: [:], autoCapture: nil)
+            settings.gptkFramework = missing
+            check(!settings.restartPending, "choosing a path while disabled should not require a reboot")
+            settings.gptk = true
+            let saved = LauncherSettings()
+            check(settings.restartPending && saved.gptk && saved.gptkFramework == missing, "opt-in survives restart")
+            let (fallback, _) = try Options.resolve(base, settings: saved)
+            check(fallback.gptk == nil && !fallback.cmdline.contains("steamac.gptk="), "missing framework activated guest")
+            let (off, overrides) = try Options.resolve(base + ["--no-gptk"], settings: saved)
+            check(off.gptk == nil && overrides[.gptk] == "--no-gptk" && saved.gptk, "temporary opt-out")
+            do {
+                _ = try Options.resolve(base + ["--gptk", missing], settings: saved)
+                failures.append("GPTK: accepted an invalid explicit framework")
+            } catch let error as OptionError {
+                check(error.localizedDescription.contains("--gptk"), "wrong framework error")
+            }
+            settings.resetAll()
+            let reset = LauncherSettings()
+            check(!reset.gptk && reset.gptkFramework.isEmpty, "reset retained GPTK")
+        } catch { failures.append("GPTK: \(error)") }
+        return failures
+    }
+
     static func run(_ o: Options, overrides: [LauncherSettings.Key: String]) -> Never {
         let settings = LauncherSettings.shared
         let profileID = 2147483646
@@ -246,8 +299,21 @@ enum SettingsSelfTest {
         var failures = CrashReporting.scrubSelfCheck() + CrashReporting.scannerSelfCheck() + CrashReporting.exitSelfCheck()
             + VMSizing.selfCheck()
             + UpdateChecker.selfCheck() + MacTime.selfCheck() + Options.shareMountSelfCheck() + KeyboardLayoutSync.selfCheck() + ClipboardSync.selfCheck() + GameProfile.selfCheck()
-            + SteamControllerRouting.selfCheck() + GenericHIDRouting.selfCheck()
-            + sharedLibrarySelfCheck() + sharedFolderSelfCheck() + BootProgress.limitsSelfCheck()
+            + SteamControllerRouting.selfCheck() + GenericHIDRouting.selfCheck() + PadPort.coalesceSelfCheck()
+            + Ext4Probe.selfCheck() + DiskShrinker.selfCheck() + CreateDiskWindowController.firstRunSelfCheck() + CreateDiskModel.phaseSelfCheck()
+            + sharedLibrarySelfCheck() + sharedFolderSelfCheck() + gptkSelfCheck() + BootProgress.limitsSelfCheck()
+            + GameSessionTracker.selfCheck()
+            + MemoryReclaim.selfCheck()
+        failures += CrashReporting.graphicsSelfCheck()
+        var lowDPI = Options()
+        lowDPI.dpi = 50
+        lowDPI.displayWidth = 8192
+        lowDPI.displayHeight = 1600
+        let edid = EdidSize.resolve(lowDPI)
+        if (edid.widthMM, edid.heightMM) != (4095, 813)
+            || edid.millimetres(8000, 8192) != (4064, 4095) {
+            failures.append("50 DPI: EDID must clamp each side to 4095 mm at boot and on resize")
+        }
         let savedVirtualPad = settings.virtualPad
         let savedPadType = settings.padType
         context.needsInputMonitoring = true
@@ -392,6 +458,57 @@ enum SettingsSelfTest {
             step()
         }
 
+        func compactAlerts(then done: @escaping () -> Void) {
+            sw.show(tab: .advanced)
+            let reclaimed = DiskCompact.Outcome(path: "selftest.img", beforeAllocated: 8 << 30,
+                                                afterAllocated: 4 << 30, detail: "trimmed")
+            let unchanged = DiskCompact.Outcome(path: "selftest.img", beforeAllocated: 4 << 30,
+                                                afterAllocated: 4 << 30, detail: "already compact")
+            var cases: [(String, Result<DiskCompact.Outcome, OptionError>, Bool, Int)] = [
+                ("reclaimed sheet", .success(reclaimed), true, 0),
+                ("unchanged sheet", .success(unchanged), true, 0),
+                ("failure sheet", .failure(OptionError("selftest trim failure")), true, 0),
+                ("reclaimed standalone", .success(reclaimed), false, 0),
+                ("failure standalone", .failure(OptionError("selftest trim failure")), false, 0),
+                ("cancel sheet", .success(reclaimed), true, 1),
+                ("cancel standalone", .success(reclaimed), false, 1),
+            ]
+            func nextAlert() {
+                guard !cases.isEmpty else { return done() }
+                let (name, result, sheet, button) = cases.removeFirst()
+                let alert = DiskCompactAlert.result(result)
+                if button == 1 { alert.addButton(withTitle: String(localized: "Cancel")) }
+                let expected = NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + button)
+                var responses: [NSApplication.ModalResponse] = []
+                // A regression to runModal must fail rather than leave this self-test hanging.
+                let watchdog = Timer(timeInterval: 1.5, repeats: false) { _ in
+                    failures.append("compaction \(name): presentation blocked the main queue")
+                    NSApp.modalWindow?.orderOut(nil)
+                    NSApp.abortModal()
+                }
+                RunLoop.main.add(watchdog, forMode: .common)
+                RunLoop.main.add(watchdog, forMode: .modalPanel)
+                DiskCompactAlert.present(alert, for: sheet ? sw.window : nil) { responses.append($0) }
+                watchdog.invalidate()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    let visible = alert.window.isVisible && NSApp.modalWindow == nil
+                        && (!sheet || sw.window.attachedSheet === alert.window)
+                    if !visible || !responses.isEmpty || alert.informativeText.isEmpty {
+                        failures.append("compaction \(name): alert missing, modal or completed before dismissal")
+                    }
+                    log("selftest-settings: compaction \(name): main-queue callback ran while alert remained open: \(visible ? "ok" : "FAIL")")
+                    alert.buttons[button].performClick(nil)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                        if responses != [expected] || alert.window.isVisible {
+                            failures.append("compaction \(name): dismissal responses=\(responses.map(\.rawValue)) visible=\(alert.window.isVisible)")
+                        }
+                        nextAlert()
+                    }
+                }
+            }
+            nextAlert()
+        }
+
         /// Display tab: open the real window-size popup, check its items (every size preset, Fit to screen,
         /// Custom…) → DIR/settings-display-presets.{txt,png}, then reveal "Custom…"
         /// (settings-display-custom.png). The saved window size is restored afterwards.
@@ -481,7 +598,22 @@ enum SettingsSelfTest {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                 capture("advanced-custom", sw.snapshot())
                 (settings.cpus, settings.memMiB) = saved
-                done()
+                // The framework picker and status are at the bottom of the scrollable form.
+                func scroll(_ view: NSView) {
+                    if let scroll = view as? NSScrollView, let document = scroll.documentView {
+                        let clip = scroll.contentView
+                        let bottom = document.isFlipped ? max(0, document.bounds.height - clip.bounds.height) : 0
+                        clip.scroll(to: NSPoint(x: 0, y: bottom))
+                        scroll.reflectScrolledClipView(clip)
+                    } else {
+                        view.subviews.forEach(scroll)
+                    }
+                }
+                if let content = sw.window.contentView { scroll(content) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                    capture("advanced-graphics", sw.snapshot())
+                    done()
+                }
             }
         }
 
@@ -546,19 +678,46 @@ enum SettingsSelfTest {
             step()
         }
 
+        /// The first-run assistant: DIR/settings-first-run.png (Welcome) and one PNG per later step,
+        /// Install with a made-up download status.
+        func assistantSteps(then: @escaping () -> Void) {
+            CreateDiskWindowController.show(settings: settings, firstRun: true)
+            guard let model = CreateDiskWindowController.visibleModel else {
+                failures.append("first-run: assistant did not open")
+                return then()
+            }
+            let download = DiskCreator.Status(title: "Downloading SteamOS…", detail: "",
+                                              localizedTitle: String(localized: "Downloading SteamOS…"),
+                                              localizedDetail: String(localized: "\("42")% · \("1.9") of \("4.5") GB · \("38") MB/s"),
+                                              fraction: 0.33, stage: "reconstruct", stageFraction: 0.42)
+            var shots: ArraySlice<(String, () -> Void)> = [
+                ("first-run", { model.preview(step: .welcome) }),
+                ("first-run-setup", { model.preview(step: .setup) }),
+                ("first-run-license", { model.preview(step: .license) }),
+                ("first-run-install", { model.preview(step: .install, status: download, remaining: 7 * 60, running: true) }),
+                ("first-run-ready", { model.preview(step: .install, done: true) }),
+            ]
+            func shot() {
+                guard let (name, show) = shots.popFirst() else {
+                    CreateDiskWindowController.visibleWindow?.close()
+                    return then()
+                }
+                show()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+                    capture(name, CreateDiskWindowController.visibleWindow.flatMap(SettingsWindowController.snapshot))
+                    shot()
+                }
+            }
+            shot()
+        }
+
         func next() {
             guard let tab = tabs.popFirst() else {
                 CreateDiskWindowController.show(settings: settings)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
                     capture("create-disk", CreateDiskWindowController.visibleWindow.flatMap(SettingsWindowController.snapshot))
                     CreateDiskWindowController.visibleWindow?.close()
-                    let alert = FirstRun.makeAlert(settings: settings)
-                    alert.layout()
-                    alert.window.center()
-                    alert.window.makeKeyAndOrderFront(nil)
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-                        capture("first-run", SettingsWindowController.snapshot(alert.window))
-                        alert.window.orderOut(nil)
+                    assistantSteps {
                         // The "What is sent" popover content, in a plain window.
                         let host = NSHostingView(rootView: WhatIsSentView())
                         let w = NSWindow(contentRect: NSRect(origin: .zero, size: host.fittingSize), styleMask: [.titled],
@@ -571,7 +730,7 @@ enum SettingsSelfTest {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                             capture("what-is-sent", SettingsWindowController.snapshot(w))
                             w.orderOut(nil)
-                            displayPresets { advancedCustom { backgroundMute(then: finish) } }
+                            compactAlerts { displayPresets { advancedCustom { backgroundMute(then: finish) } } }
                         }
                     }
                 }

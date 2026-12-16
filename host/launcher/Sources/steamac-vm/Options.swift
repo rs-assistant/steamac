@@ -43,7 +43,7 @@ struct Options {
     }
 
     /// Why a folder is never shared. SteamOS can create, change and delete anything in the share
-    /// (libkrun patch 0031 keeps it inside the folder), so these would hand it the Mac's system
+    /// (libkrun patch 0033 keeps it inside the folder), so these would hand it the Mac's system
     /// folders, other users' files, this user's whole home or ~/Library (LaunchAgents, keychains).
     enum ShareRefusal: Equatable {
         /// `refusedShareFolders`: /, /System, /Library, /Users, /Applications, /private, /Volumes
@@ -175,6 +175,7 @@ struct Options {
     var dpi: Int?
     var displayMM: (Int, Int)?
     var selftestOverlay = false
+    var overlayPreview = false
     var selftestStall = false
     var selftestPill = false
     var headless = false
@@ -188,6 +189,11 @@ struct Options {
     var selftestPointer = false
     var selftestGameLayers = false
     var sound = true
+    /// Pages the guest reports free (virtio-balloon free page reporting) are replaced with fresh
+    /// memory, which gives them back to macOS (VM.swift). --no-free-page-replace madvise()s them.
+    var freePageReplace = true
+    /// SteamOS drops its page cache under host memory pressure with no game running (MemoryReclaim).
+    var memoryReclaim = true
     var sshPort = 2222
     /// Steam client of this boot (kernel cmdline `steamac.steam_client=`).
     var steamClient = LauncherSettings.SteamClient.deck
@@ -198,6 +204,7 @@ struct Options {
     /// Experimental wmtr context type: its executor library (STEAMAC_WMTR_LIB, set by VM.start
     /// with STEAMAC_WMTR=1); nil = off.
     var wmtrLibrary: String?
+    var gptk: GPTK?
     var shmMiB = 8192
     var gpuFlags: UInt32? = nil
     var gvproxyPath: String?
@@ -228,6 +235,9 @@ struct Options {
     var createDisk: String?
     /// --grow-disk PATH --home-gib N (no VM): enlarge an existing disk, never shrink.
     var growDisk: String?
+    /// --shrink-disk PATH --home-gib N (no VM): shrink home capacity (FS must already fit, or
+    /// use Settings Shrink Disk… for the initramfs pass).
+    var shrinkDisk: String?
     var createBranch: String?
     var createHomeGiB = DiskLayout.defaultHomeGiB
     var createPassword: String?
@@ -257,9 +267,11 @@ struct Options {
                       [--krun-log-level 0-5] [--perf-stats]
                       [--no-crash-reports] [--steam-client frame|deck|deckbeta]
                       [--vulkan-driver moltenvk|kosmickrisp] [--lan-remote-play | --no-lan-remote-play]
-                      [--wmtr-lib PATH | --no-wmtr]
+                      [--wmtr-lib PATH | --no-wmtr] [--gptk PATH | --no-gptk] [--no-free-page-replace]
+                      [--no-memory-reclaim]
            steamac-vm --selftest-display [--headless] [--selftest-out DIR] [--display WxH]
            steamac-vm --selftest-overlay [--selftest-out DIR] [--display WxH]
+           steamac-vm --overlay-preview [--display WxH]
            steamac-vm --selftest-stall [--selftest-out DIR] [--display WxH]
            steamac-vm --selftest-pill [--selftest-out DIR] [--display WxH]
            steamac-vm --selftest-settings [--selftest-out DIR]
@@ -308,7 +320,7 @@ struct Options {
       --display WxH        initial window size in points (default 1280x800); the guest display follows
                            the window: content size in points = guest pixels, x the screen's backing
                            scale with Settings > Display > Retina resolution (even, min 800x500, max
-                           4094), applied when a resize / fullscreen switch ends
+                           8192), applied when a resize / fullscreen switch ends
       --refresh HZ         EDID refresh rate (default 60)
       --dpi N              EDID pixel density instead of the default physical size (below)
       --display-mm WxH     EDID physical size in millimetres at the initial size (overrides --dpi)
@@ -372,6 +384,14 @@ struct Options {
                            winemetal calls run on this Mac's Metal by the executor library PATH
                            (default: Settings > Advanced "Allow DXMT", off unless changed)
       --no-wmtr            the guest gets no wmtr context type for this run
+      --gptk PATH          enable SteamMac D3DMetal for this boot using Apple's D3DMetal.framework at PATH
+                           (experimental, needs Rosetta and Proton 11 ARM64; default: Settings > Advanced, off)
+      --no-gptk            disable GPTK for this boot even if enabled in Settings
+      --no-free-page-replace  keep the RAM that SteamOS frees charged to this Mac (libkrun's default
+                           madvise()); by default it is replaced with fresh memory and given back
+      --no-memory-reclaim  SteamOS keeps its page cache; by default, while macOS is under memory pressure
+                           and no game runs (also 15 s after the last game quits), it drops it and
+                           compacts memory, so free page reporting gives that RAM back to the Mac
 
     Creating a SteamOS disk (no Docker; the same code as Settings > Advanced "Create New Disk…"):
       --create-disk PATH   download the signed SteamOS bundle of the branch (default: the saved setting,
@@ -390,6 +410,9 @@ struct Options {
                            SteamOS Disk window or an earlier --accept-eula), remembered afterwards
       --grow-disk PATH     grow an existing disk's home capacity to --home-gib N (grow only).
                            SteamOS must be stopped; partition and filesystem grow on its next boot.
+      --shrink-disk PATH   shrink home capacity to --home-gib N (VM stopped). Refuses when used
+                           data would not fit. Only rewrites GPT/truncates when ext4 is clean and
+                           fits; use Shrink Disk… in Settings for the one-shot e2fsck/resize boot.
 
     SSH: --ssh-password DISK prints user, generated password and state (pending / applied) of DISK
     (the password Settings > Advanced shows; it exists once SSH was enabled for that disk).
@@ -414,6 +437,8 @@ struct Options {
                            close the window (guest power key) 4 s later
       --selftest-overlay   drive the FX boot/shutdown overlay with synthetic console and fx.progress
                            input and write window captures at several progress points
+      --overlay-preview    play a scripted boot on the FX overlay in a window, without a VM, and
+                           replay it (⌘R); Preview menu switches the spark style (⌘1-⌘5)
       --selftest-stall     drive the GPU-idle indicator with synthetic GPU counters and heartbeats
                            and write window captures (indicator shown / hidden / not responding)
       --selftest-pill      boot overlay vs progress pill (click / key / menu collapse, download stages keep
@@ -427,6 +452,7 @@ struct Options {
       --selftest-pointer   host pointer -> guest cursor mapping (Retina on/off, window vs scanout size,
                            full-screen letterbox, MetalFX, the guest's focused surface from focus lines)
       --selftest-game-layers verify game layer visibility and the Metal HUD's game/picture policy
+                           and DXMT frame reporting and log limits
       --resize-selftest S  S seconds after Steam is ready, resize the window 1600x1000 -> fullscreen ->
                            windowed -> 1280x800, wait for the guest's new scanout each time and dump
                            frames to <--frame-dump>-resize-N-*.png
@@ -527,6 +553,13 @@ struct Options {
                 o.vulkanDriver = d
             case "--wmtr-lib": o.wmtrLibrary = try value(a)
             case "--no-wmtr": o.wmtrLibrary = nil
+            case "--gptk":
+                let path = try value(a)
+                guard !path.isEmpty else { throw OptionError("--gptk needs a D3DMetal.framework path") }
+                o.gptk = GPTK(framework: URL(fileURLWithPath: path).path, overrides: ProcessInfo.processInfo.environment)
+            case "--no-gptk": o.gptk = nil
+            case "--no-free-page-replace": o.freePageReplace = false
+            case "--no-memory-reclaim": o.memoryReclaim = false
             case "--shm-mib": o.shmMiB = try int(a)
             case "--gpu-flags":
                 let v = try value(a)
@@ -564,6 +597,7 @@ struct Options {
             case "--selftest-display": o.selftestDisplay = true
             case "--selftest-out": o.selftestOut = try value(a)
             case "--selftest-overlay": o.selftestOverlay = true
+            case "--overlay-preview": o.overlayPreview = true
             case "--selftest-stall": o.selftestStall = true
             case "--selftest-pill": o.selftestPill = true
             case "--selftest-settings": o.selftestSettings = true
@@ -577,6 +611,7 @@ struct Options {
             case "--reference-disk": o.referenceDisk = try value(a)
             case "--create-disk": o.createDisk = try value(a)
             case "--grow-disk": o.growDisk = try value(a)
+            case "--shrink-disk": o.shrinkDisk = try value(a)
             case "--branch":
                 let v = try value(a)
                 guard DiskCreator.branches.contains(v) else { throw OptionError("--branch: stable or rc") }
@@ -614,9 +649,9 @@ struct Options {
     }
 
     var isSelftest: Bool {
-        selftestDisplay || selftestOverlay || selftestStall || selftestPill || selftestSettings || selftestProvision || selftestRemotePlay
+        selftestDisplay || selftestOverlay || overlayPreview || selftestStall || selftestPill || selftestSettings || selftestProvision || selftestRemotePlay
             || selftestMetalCache || selftestPointer || selftestGameLayers || selftestStream || selftestStreamNet || createDisk != nil || growDisk != nil
-            || showSSHPassword != nil
+            || shrinkDisk != nil || showSSHPassword != nil
     }
 
     /// Command line + saved settings (+ app bundle resources): what this boot runs with, and which
@@ -636,10 +671,19 @@ struct Options {
             log("gpu: wmtr: \(reason); the guest gets no wmtr context type")
             o.wmtrLibrary = nil
         }
+        if !o.isSelftest, let reason = o.gptk?.unavailableReason {
+            guard !o.explicit.contains("--gptk") else { throw OptionError("--gptk: \(reason)") }
+            log("gpu: GPTK off: \(reason)")
+            o.gptk = nil
+        }
         if !o.isSelftest {
             AppBundle.fill(&o, settings: settings, overrides: &overrides)
-            Provision.attachPending(&o)
-            Provision.attachConfig(&o)
+            if Supervisor.isShrinkBoot {
+                try DiskShrinker.attachPending(&o)
+            } else {
+                Provision.attachPending(&o)
+                Provision.attachConfig(&o)
+            }
             let words = o.cmdline.split(separator: " ")
             func add(_ key: String, _ value: @autoclosure () -> String?) {
                 guard !words.contains(where: { $0.hasPrefix(key + "=") }), let v = value() else { return }
@@ -648,6 +692,11 @@ struct Options {
             add("steamac.ssh", o.sshPort == 0 ? "0" : "1")
             add("steamac.steam_client", o.steamClient.rawValue)
             add("steamac.gfx", o.wmtrLibrary == nil ? "vulkan" : "dxmt")
+            // The diagnostic runner stages its own tools with steamac.gptk=0.
+            if words.contains("steamac.gptk=1"), o.gptk == nil {
+                throw OptionError("steamac.gptk=1 requires an available GPTK runtime; use --gptk PATH")
+            }
+            if o.gptk != nil { add("steamac.gptk", "1") }
             add("steamac.gpu_mib", String(VMSizing.gpuBudgetMiB(memMiB: o.memMiB)))
             add("steamac.share", o.share == nil ? nil : o.shareMount)
             if o.share != nil && o.shareLibrary && o.shareReadOnly {
@@ -718,6 +767,13 @@ struct Options {
                 chosen = ""
             }
             wmtrLibrary = s.wmtr ? LauncherSettings.Wmtr.path(for: chosen) : nil
+        }
+        if given("--gptk") || given("--no-gptk") {
+            let flag = gptk == nil ? "--no-gptk" : "--gptk"
+            ov[.gptk] = flag
+            ov[.gptkFramework] = flag
+        } else if s.gptk {
+            gptk = GPTK(framework: s.gptkFramework)
         }
         if given("--no-sound") { ov[.soundEnabled] = "--no-sound" } else { sound = s.soundEnabled }
         if given("--share") || given("--no-share") {

@@ -116,6 +116,93 @@
 #   hash-deduplicated .metal event attachments per process; Sentry truncates extra
 #   fields at 16 KiB. sentry-ad-capture.sh checks exact recovery and byte/line
 #   boundaries through real failures. No Bodycam compiler workaround is claimed.
+#   MoltenVK 0055 (STEAMAC-AG/G, RDR2): the game creates pipeline-statistics
+#   pools despite pipelineStatisticsQuery=false (invalid VUID-00791 usage).
+#   Keep that feature false, but accept these pools with explicitly zeroed
+#   requested counters and normal reset/completion/availability/copy semantics,
+#   instead of losing an asynchronously created Venus object. Split native
+#   timestamp storage into <=4096-sample Metal buffers (8192 used to request
+#   65536 bytes, above Apple's 32768-byte limit); retain the existing CPU
+#   timestamp fallback when the process-wide counter-buffer budget is exhausted.
+#   MoltenVK 0056 (STEAMAC-AG/G): heap size / height is not a CPU row pitch.
+#   A 4x64 BC1 host import reproduces the exact AGX bytes_per_row assertion;
+#   300x3 RGBA8 produced 2730-byte fractional-texel rows. Use texel/block pitches
+#   for separate image backing copies, retaining heap offsets for aliases, and
+#   never copy a mapped heap texture onto its own opaque tiled memory. LINEAR
+#   3D remains unsupported (as advertised); refusal now retains the descriptor.
+#   sentry_ag checks all counters, chunk-boundary resolves, imported/ordinary
+#   image bytes, host-copy paths, and valid 1D-as-2D/LINEAR controls.
+#   MoltenVK 0057 (STEAMAC-AG/G diagnostics): Story-mode and appid 1859910
+#   reports contain only a generic queue-submit timeout, no shader or encoder
+#   identity; appid 1373880 has a real Metal code-8 OOM (10173 MiB allocated).
+#   Keep encoder status/signposts/shader validation logs even at errors-only
+#   logging, and explain how to enable status/shader capture when absent.
+#   sentry_ag_gpu uses synthetic Metal error records to test the real formatter;
+#   it does not induce a GPU fault or claim to reproduce/fix the Story-mode hang.
+#   SPIRV-Cross 0061 (STEAMAC-AS): Metal has no threadgroup atomic_float. The
+#   captured shader needs atomic stores, loads and float adds, not only stores.
+#   Keep logical float storage; use atomic_uint bitcasts and a CAS loop for FAdd.
+#   Device atomic_float stays native. sentry-as-shared-float.sh fails before and
+#   passes after in MSL 2.4/3/4, checking 512 contended GPU adds, original values,
+#   NaN termination, signed zero, exchange and ordinary shared accesses.
+#   SPIRV-Cross 0062 (STEAMAC-AV, appid 3489700): the object-stage vertex fetch
+#   cast a single packed_half2 to an entire float2[2] input. Recurse through
+#   array elements/matrix columns, fetching each location's own format and binding.
+#   sentry-av-array-input.sh reproduces that error before and checks all three
+#   vertex payloads after, with separate offsets/strides and half/float/normalized/
+#   packed formats, in MSL 3 and 4. Neither report retained original SPIR-V.
+#   STEAMAC-57's new 33024-byte recurrence is NOT the vec3-padding case fixed by
+#   0057: float2[2752] + float[2752] genuinely exceeds the 32768-byte limit.
+#   SPIRV-Cross 0063 (STEAMAC-87/BB, 1.9.14 regression of 8959e4b): sparse
+#   width-link maps were mistaken for complete interfaces by the old Component
+#   naming workaround, dropping _2/_3 and duplicating user(locnN) declarations.
+#   Preserve component suffixes on both raster stages while keeping width lookup
+#   exact. sentry-87-components.sh checks plain/block float2+float2 and float3+float
+#   beside linked widths, pixels, equal-width controls and serialized cache reuse.
+#   The patch-series hash invalidates old MSL caches; no cache schema changes.
+#   MoltenVK 0058 (STEAMAC-3/D8/D9): Metal allows 32 residency sets per MTLCommandQueue,
+#   and MoltenVK's cached queues are shared by every VkDevice: adding each device's set
+#   to the queue aborted at the 33rd live VkDevice (_addResidencySets assertion). Use
+#   the set per command buffer (useResidencySet:). REPRO_CASE=queue-residency: 40 live
+#   devices fill/read back their own buffers, half are replaced; 1.9.15 aborts at 33.
+#   MoltenVK 0059 (STEAMAC-CA, M2 Max): undefined llvm.agx2.sample.itrproj.1xf, the M1
+#   failure 0051/0053 avoid with pull-model sample-rate interpolation, enabled only on
+#   Apple7-without-Apple8. Enable it for Apple7/Apple8 (M1, M2), not Apple9+ (no
+#   reports). Verified on M1 only: the captured pair links with the workaround.
+#   MoltenVK 0060 (STEAMAC-5/D3/D4, AGX crash encoding copyFromTexture:...toBuffer:): every
+#   distinct buffer/image copy shape is logged once ("[mvk-copy] shape", 128 per process) and
+#   a copy whose level, slice, size or buffer span is out of range of its Metal objects is
+#   logged and not encoded. REPRO_CASE=sentry-5-copy-range: Metal validation aborted before.
+#   MoltenVK 0061 (STEAMAC-DY/DZ, BeamNG.drive via DXVK, M5): vertex binding 31 (past
+#   maxVertexInputBindings 31) became Metal buffer index 4294967295 and Metal aborted on
+#   the vertex descriptor. Pipelines using such a binding fail, logged (mesh pipelines before
+#   object-stage conversion, which faulted in SPIRV-Cross); vertex buffer binds past the limit
+#   (copied over the index buffer binding) are dropped, logged.
+#   vertex_input.c binding_past_limit / gs_binding_past_limit / bind_past_limit.
+#   MoltenVK 0062 (STEAMAC-E9, Counter-Strike 2): Metal compiled a cached MSL source cut off at
+#   a zero byte (7196 bytes ending inside an indent: "expected '}'"), from pipeline cache data
+#   whose MSL bytes were zeroed. Such entries (or ones that do not decompress) are dropped
+#   before compiling, logged; the pipeline is converted again. REPRO_CASE=sentry-e9-cache-msl.
+#   MoltenVK 0063/0064 (STEAMAC-KX/KW, AZ/AY, FW/FV): skip missing buffer operands and
+#   keep allocation and query pools alive until Metal callbacks finish. REPRO_CASE=sentry-5-copy-range.
+#   MoltenVK + SPIRV-Cross 0069 (STEAMAC-G): supply DrawIndex for direct and indirect
+#   draws, including tessellation and geometry conversion. REPRO_CASE=sentry-g-draw-index.
+#   SPIRV-Cross 0064 (STEAMAC-B6/B7/B8/B9, dxil-spirv continue-construct image writes):
+#   robustImageAccess2 guards OpImageWrite with its own if-scope, which the for-loop
+#   emitter comma-joined into the increment (`expected ')'`). A continue block whose
+#   statements open a scope is now emitted structured (for (;;), continue inline).
+#   sentry-b6-continue.sh reproduces the error from valid SPIR-V and checks GPU writes.
+#   SPIRV-Cross 0065 (STEAMAC-CB/CF, `use of undeclared identifier`): a robustBufferAccess2 load
+#   hoisted out of a loop had its bounds check re-applied at every use, after the loop naming
+#   a temporary of the loop. A load emitted to a temporary is now zeroed where it is assigned.
+#   sentry-cb-robust-hoist.sh reproduces the error from valid SPIR-V and checks GPU values.
+#   SPIRV-Cross 0066: stage bool vectors, packed stores, arrays of structs, active descriptors,
+#   the Metal level type and keyword-table lifetime. See repro/sentry-msl-interface.sh.
+#   SPIRV-Cross 0071 (STEAMAC-57): element-only Workgroup vec3 arrays use packed storage
+#   (2560 float3 elements = 30720 bytes). See repro/sentry-57-extra.sh. Does not reduce
+#   the genuine 33024/43012-byte requirements of the scalar and vec2 cases.
+#   SPIRV-Cross 0072 (STEAMAC-FP): nested storage-image helper calls propagate reads and
+#   writes to the actual texture, without promoting other callers. See sentry-msl-interface.sh.
 #   Xcode        command line tools + Metal toolchain (built and tested with Xcode 26.3)
 #
 # Build is UTM's (scripts/build_dependencies.sh build_moltenvk): ./fetchDependencies --macos
@@ -409,6 +496,22 @@ mvk_version=$(sed -n 's/.*"api_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1
 	echo "         producer lanes, and key/cache the interface adapter (historical STEAMAC-2M/88)"
 	echo "  0054 = steamac: retain failed shader source up to 256 KiB / 8192 lines for bounded"
 	echo "         replayable event attachments (STEAMAC-AD diagnostics, not a compiler workaround)"
+	echo "  0055 = steamac: keep invalid unsupported statistics pools alive with zero counters"
+	echo "         without advertising the feature; chunk native timestamp storage at 4096 samples"
+	echo "         (STEAMAC-AG/G; retain CPU fallback on process-wide counter exhaustion)"
+	echo "  0056 = steamac: use texel/block CPU pitches for separate optimal image backings,"
+	echo "         avoid in-place copies of mapped heap textures; retain rejected LINEAR descriptors"
+	echo "         (STEAMAC-AG/G; 4x64 BC1 AGX assertion and 300x3 RGBA8 pitch regressions)"
+	echo "  0057 = steamac: retain GPU encoder/signpost/shader-log evidence at errors-only logging"
+	echo "         and give opt-in capture instructions (STEAMAC-AG/G diagnostics, no hang fix)"
+	echo "  0058 = steamac: device residency sets per command buffer, not per shared queue (STEAMAC-3/D8/D9: 32-set queue limit)"
+	echo "  0059 = steamac: projected sample-rate interpolation workaround on M2 too (STEAMAC-CA)"
+	echo "  0060 = steamac: buffer/image copy shapes logged once; out-of-range copies logged and skipped (STEAMAC-5/D3/D4)"
+	echo "  0061 = steamac: vertex bindings past maxVertexInputBindings fail the pipeline; binds past it dropped (STEAMAC-DY/DZ)"
+	echo "  0062 = steamac: pipeline cache entries whose MSL has a zero byte or does not decompress are dropped (STEAMAC-E9)"
+	echo "  0063 = steamac: skip buffer copies with a missing operand (STEAMAC-KX/KW)"
+	echo "  0064 = steamac: retain temporary allocation and query pools through completion (STEAMAC-AZ/AY/FW/FV)"
+	echo "  0069 = steamac: bind the per-draw ordinal for DrawIndex (STEAMAC-G)"
 	echo "SPIRV-Cross patches (host/moltenvk/patches/spirv-cross):"
 	for p in "$here"/patches/spirv-cross/*.patch; do echo "  $(basename "$p")"; done
 	echo "  0001/0002 = KhronosGroup/SPIRV-Cross 35f52882+da223760 and 0706157e (PR #2666), library only"
@@ -519,6 +622,20 @@ mvk_version=$(sed -n 's/.*"api_version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1
 	echo "         (STEAMAC-A9); nested unpacking helpers preserve all decoded channels"
 	echo "  0060 = steamac: emit geometry mesh ClipDistance user(clipN) copies alongside"
 	echo "         native clip_distance arrays (STEAMAC-A2); block/native-only paths preserved"
+	echo "  0061 = steamac: emulate Workgroup float atomic load/store/exchange with uint bits"
+	echo "         and float FAdd with a CAS loop (STEAMAC-AS); device atomic_float unchanged"
+	echo "  0062 = steamac: fetch array/matrix vertex inputs one location at a time"
+	echo "         with each location's binding/offset/format (STEAMAC-AV, half2[2])"
+	echo "  0063 = steamac: preserve vertex/fragment component suffixes with sparse width-link maps"
+	echo "         (STEAMAC-87/BB; 1.9.14 duplicate locnN regression, pixels/cache round trip)"
+	echo "  0064 = steamac: continue blocks with scoped statements (robust image-write guards) emitted as structured loops"
+	echo "         (STEAMAC-B6/B7/B8/B9 'expected )' in for-loop increments)"
+	echo "  0065 = steamac: robust buffer loads in temporaries zeroed where assigned, not at each use"
+	echo "         (STEAMAC-CB/CF 'use of undeclared identifier' after a loop)"
+	echo "  0066 = steamac: stage field casts, array copies, active descriptors and MSL keyword lifetime"
+	echo "  0069 = steamac: lower DrawIndex to a draw-local constant buffer (STEAMAC-G)"
+	echo "  0071 = steamac: pack element-only Workgroup vec3 arrays (STEAMAC-57)"
+	echo "  0072 = steamac: infer storage texture access through nested helper calls (STEAMAC-FP)"
 	echo
 	echo "Geometry shader emulation limits: no GS instancing (Invocations > 1); B8G8R8A8 and packed"
 	echo "  (2_10_10_10, 11_11_10) vertex formats are not swizzled/unpacked by the object stage; vertex outputs are"

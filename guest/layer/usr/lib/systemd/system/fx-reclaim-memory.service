@@ -1,0 +1,19 @@
+# steamac: give SteamOS's spare memory back to the Mac. The session's fx-progress-agent writes
+# ~/.local/share/steamac/reclaim-request; fx-reclaim-memory.path starts this oneshot as root to
+# drop the clean page cache and compact memory, so free page reporting returns whole 2 MiB blocks.
+[Unit]
+Description=FX Steam Launcher reclaim memory for the Mac
+ConditionPathExists=/home/steamos/.local/share/steamac/reclaim-request
+# No start limit: a run of failing requests (a session process can drop anything at the request
+# path) must not put this unit, and with it fx-reclaim-memory.path, into a failed state until the
+# next boot. Every run removes the request, so this cannot spin.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# Below the agent's 2-minute response timeout; dropping caches and compacting take seconds.
+TimeoutStartSec=100s
+ExecStart=/usr/lib/steamac/reclaim-memory
+Nice=10
+PrivateTmp=yes
+PrivateNetwork=yes

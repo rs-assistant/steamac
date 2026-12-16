@@ -1,6 +1,7 @@
 import CKrun
 import Darwin
 import Foundation
+import Metal
 
 struct KrunError: Error, CustomStringConvertible {
     let call: String
@@ -33,8 +34,52 @@ final class VM {
     /// Boot EDID; its mm-per-pixel is reused for every resize (constant DPI).
     let edid: EdidSize.Result
     private var displaySize: (Int, Int, Int, Int)   // px w, h, mm w, h
-    /// Largest guest display side libkrun's EDID detailed timing can describe.
-    static let maxDisplaySide = 4095
+    /// Largest guest display side: Linux virtio-gpu's mode limit. libkrun advertises sides
+    /// above 4095 (the EDID detailed timing limit) with a DisplayID extension.
+    static let maxDisplaySide = 8192
+
+    /// A macOS guest can expose a paravirtual Metal GPU but no usable nested Hypervisor API
+    /// (STEAMAC-15: IpaGetMaximum failed before the first guest instruction).
+    struct HostEnvironment {
+        var vmmPresent: Int?
+        var hypervisorSupported: Int?
+        var model: String?
+        var gpu: String?
+
+        static var current: HostEnvironment {
+            HostEnvironment(vmmPresent: integer("kern.hv_vmm_present"),
+                            hypervisorSupported: integer("kern.hv_support"),
+                            model: ReportBundle.sysctl("hw.model"),
+                            gpu: MTLCreateSystemDefaultDevice()?.name)
+        }
+
+        private static func integer(_ name: String) -> Int? {
+            var value: Int32 = 0
+            var size = MemoryLayout<Int32>.size
+            guard sysctlbyname(name, &value, &size, nil, 0) == 0 else { return nil }
+            return Int(value)
+        }
+
+        var isVirtualMachine: Bool {
+            vmmPresent == 1 || model?.lowercased().hasPrefix("virtualmac") == true
+                || gpu?.localizedCaseInsensitiveContains("paravirtual") == true
+        }
+
+        var rejection: String? {
+            if isVirtualMachine {
+                return String(localized: "FX Steam Launcher cannot start SteamOS inside a macOS virtual machine. Nested virtualization is not supported. Run the launcher directly on your Mac, not inside a virtual machine.")
+            }
+            if hypervisorSupported == 0 {
+                return String(localized: "Hardware virtualization is unavailable on this system. FX Steam Launcher needs the macOS Hypervisor framework to start SteamOS. Run the launcher directly on a supported Mac.")
+            }
+            // Older macOS versions may omit a sysctl; absence alone is not a refusal.
+            return nil
+        }
+
+        var diagnostic: String {
+            "kern.hv_vmm_present=\(vmmPresent.map(String.init) ?? "?"), kern.hv_support=\(hypervisorSupported.map(String.init) ?? "?"), hw.model=\(model ?? "?"), GPU=\(gpu ?? "?")"
+        }
+    }
 
     init(options o: Options, display: DisplayBackend, console: Console, progressPort: ProgressPort?,
          clockPort: ClockPort?, sleepPort: SleepPort?, padPorts: [PadPort], clipboardPort: ClipboardPort?,
@@ -43,6 +88,16 @@ final class VM {
         try krun("krun_init_log", krun_init_log(KRUN_LOG_TARGET_DEFAULT, o.krunLogLevel, UInt32(KRUN_LOG_STYLE_AUTO), 0))
         ctx = UInt32(try krun("krun_create_ctx", krun_create_ctx()))
         try krun("krun_set_vm_config", krun_set_vm_config(ctx, UInt8(o.cpus), UInt32(o.memMiB)))
+        // Free page reporting (guest CONFIG_PAGE_REPORTING + virtio-balloon): libkrun's default
+        // madvise(MADV_FREE)s the reported pages, which on macOS keeps every page the guest has
+        // written to charged to this process; after a game the RAM it freed stayed in the footprint
+        // and macOS compressed and swapped it (a 12 GiB VM at a 32 GiB footprint, 22 GiB of it
+        // compressed, on a 24 GB Mac). Replace has the VMM swap the reported 2 MiB blocks for fresh
+        // memory, which releases them; the guest's next touch faults a page in again.
+        let freePages = o.freePageReplace ? KRUN_FREE_PAGE_REPORTING_MODE_REPLACE : KRUN_FREE_PAGE_REPORTING_MODE_DEFAULT
+        try krun("krun_set_balloon_free_page_reporting_mode",
+                 krun_set_balloon_free_page_reporting_mode(ctx, UInt32(freePages)))
+        log("memory: free page reporting \(o.freePageReplace ? "replaces freed guest RAM (given back to macOS)" : "madvise()s freed guest RAM (--no-free-page-replace)")")
 
         // No TSI/vsock in this guest; hvc0 = our pty (explicit console instead of the implicit
         // stdio one, so console output also works when stdout is a pipe/file).
@@ -90,7 +145,7 @@ final class VM {
         // semantics: the guest sees its own uid/gid on every file instead of the Mac's, so the
         // steamos user reads and writes the folder without ownership mapping; no DAX window.
         // Options refuses system folders, the home folder and ~/Library (shareRefusal); libkrun
-        // patch 0031 keeps the guest inside the folder. Read-only: libkrun's read-only server
+        // patch 0033 keeps the guest inside the folder. Read-only: libkrun's read-only server
         // (every write fails with EROFS).
         if let share = o.share {
             try krun("krun_add_virtiofs4(\(share))",
@@ -108,24 +163,28 @@ final class VM {
             }
         }
 
-        // GPU: Venus only (no virgl GL), host-visible shm window for blobs. virglrenderer (in this
+        // GPU: Venus (no virgl GL), host-visible shm window for blobs. virglrenderer (in this
         // process) opens the Vulkan driver named by VKR_VULKAN_DRIVER (its patch 0013).
         setenv("VKR_VULKAN_DRIVER", "@rpath/" + o.vulkanDriver.library, 1)
         setenv("VKR_GPU_BUDGET_MIB", String(o.gpuBudgetMiB), 1)
         OverlayView.vulkanDriver = o.vulkanDriver
         log("gpu: Venus → \(o.vulkanDriver.name), \(o.gpuBudgetMiB) MiB advertised memory budget")
-        // Experimental wmtr context type (libkrun 0018): libkrun reads these when it builds the GPU.
+        // Experimental wmtr context type (libkrun 0013): libkrun reads these when it builds the GPU.
         // The setting (or --wmtr-lib / --no-wmtr) decides, not an inherited environment.
         if let lib = o.wmtrLibrary {
             setenv("STEAMAC_WMTR", "1", 1)
             setenv("STEAMAC_WMTR_LIB", lib, 1)
             setenv("WMTR_PRESENT", "overlay", 1)
+            // DXMT frames bypass scanout 0; read their presents for game stats.
+            if let runDir = Supervisor.runDir { WmtrFrameFeed.start(in: runDir) }
             log("gpu: wmtr context type offered (experimental), executor \(lib)")
         } else {
             unsetenv("STEAMAC_WMTR")
             unsetenv("STEAMAC_WMTR_LIB")
             unsetenv("WMTR_PRESENT")
         }
+        GPTK.configure(o.gptk)
+        if o.gptk != nil { log("gpu: GPTK enabled (Neptune → D3DMetal)") }
         let flags = o.gpuFlags ?? (STEAMAC_VIRGL_VENUS | STEAMAC_VIRGL_NO_VIRGL)
         log("gpu: virgl flags \(String(format: "0x%08x", flags)) (\(o.gpuFlags == nil ? "default" : "command-line override"))")
         try krun("krun_set_gpu_options2", krun_set_gpu_options2(ctx, flags, UInt64(o.shmMiB) << 20))
@@ -200,8 +259,8 @@ final class VM {
         t.start()
     }
 
-    /// Ask the guest to switch its display to `width`x`height` px at the boot DPI (any thread;
-    /// libkrun regenerates the EDID and sends a display-change notification). No-op if unchanged.
+    /// Ask the guest to switch to `width`x`height` px at the boot DPI, up to the EDID physical
+    /// size limit (any thread; libkrun regenerates the EDID and notifies the guest).
     func resizeDisplay(width: Int, height: Int) {
         let (wmm, hmm) = edid.millimetres(width, height)
         guard (width, height, wmm, hmm) != displaySize else { return }
@@ -211,10 +270,10 @@ final class VM {
             return
         }
         displaySize = (width, height, wmm, hmm)
-        log("display: resized to \(width)x\(height) px (\(wmm)×\(hmm) mm, same DPI)")
+        log("display: resized to \(width)x\(height) px (\(wmm)×\(hmm) mm)")
     }
 
-    /// Press the guest power key (gpio-keys, KEY_RESTART in libkrun 1.19.6's FDT; systemd-logind
+    /// Press the guest power key (gpio-keys, KEY_RESTART in libkrun 1.19.8's FDT; systemd-logind
     /// shuts down and libkrun exits on PSCI SYSTEM_OFF/RESET). Returns false if unavailable.
     @discardableResult
     func requestShutdown() -> Bool {

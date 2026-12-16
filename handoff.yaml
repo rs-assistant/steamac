@@ -13,7 +13,7 @@ pointers:
     - ".github/workflows/host-build.yml: full host stack + launcher selftests incl. --selftest-stream-net"
     - ".github/workflows/guest-build.yml: kernel + QEMU smoke boot, initramfs, agent tests"
     - ".github/workflows/app-build.yml: kernel, mesa-aarch64, mesa-x86, mesa-verify (x86_64), guest, app (macos-26); zipped app kept 7 days"
-  libkrun_fork_patches: "host/libkrun/patches/0026-0031, documented in host/libkrun/build.sh (upstream owns 0001-0025)"
+  libkrun_fork_patches: "host/libkrun/patches/0028-0033, documented in host/libkrun/build.sh (upstream owns 0001-0027, libkrun v1.19.8)"
   last_green_ci: "head 9f08ee6: all workflows passed; Guest build passed on cbb5a42 (last commit touching guest/)"
 
 decisions:
@@ -30,7 +30,7 @@ decisions:
   - decision: "A refused shared folder (saved or via --share) boots without the share instead of erroring"
     why: "user chose this on 2026-11-11; a missing/unreadable --share folder still errors"
   - decision: "Did NOT implement 'release app ignores shared folder written directly into defaults'"
-    why: "any process that can write the user's defaults can already write ~/Library/LaunchAgents; no real protection. Confinement (patch 0031) + refused folders is the actual defence"
+    why: "any process that can write the user's defaults can already write ~/Library/LaunchAgents; no real protection. Confinement (patch 0033) + refused folders is the actual defence"
   - decision: "Merge PRs with merge commits, not rebase/squash"
     why: "keeps upstream commit SHAs so future upstream syncs merge cleanly"
   - decision: "Mesa verify runs on an x86_64 runner, not arm64"

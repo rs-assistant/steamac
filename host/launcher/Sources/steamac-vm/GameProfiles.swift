@@ -65,7 +65,7 @@ struct GameProfile: Codable, Equatable {
         return ([graphics] + (driverName.map { [$0] } ?? []) + (env.isEmpty ? [] : [env])).joined(separator: " · ")
     }
 
-    static let securityText = String(localized: "Games use DXMT only when their profile selects it. Their D3D11 and D3D10 draw through DXMT directly with the Mac's Metal using Proton 10.0 (x86-64); games with Default graphics stay on Vulkan. DXMT has compatibility gaps, including no D3D11 stream output. Allowing DXMT takes effect on the next VM start. Security risk: while on, programs in SteamOS can run code on the Mac with your user's rights. The executor runs inside the VM process and trusts the guest; a fault can stop the VM.")
+    static let securityText = String(localized: "Games use DXMT only when their profile selects it. Their D3D11 and D3D10 draw through DXMT directly with the Mac's Metal using native ARM64EC Proton when installed, or Proton 10.0 (x86-64) otherwise; games with Default graphics stay on Vulkan. DXMT has compatibility gaps, including no D3D11 stream output. Allowing DXMT takes effect on the next VM start. Security risk: while on, programs in SteamOS can run code on the Mac with your user's rights. The executor runs inside the VM process and trusts the guest; a fault can stop the VM.")
     static func selfCheck() -> [String] {
         var failures: [String] = []
         if sanitizedEnv("DXVK_A=1 PROTON_B=2 DXVK_A=3 BAD=secret WINE_X=$(id)") != "DXVK_A=3 PROTON_B=2" { failures.append("profiles: env canonicalization") }
@@ -81,10 +81,13 @@ struct GameProfile: Codable, Equatable {
         let progress = BootProgress()
         var event: GuestGameEvent?
         progress.onGameEvent = { event = $0 }
-        progress.guestLine("game-gfx 42 dxmt")
-        if event != .gfx(appid: 42, gfx: "dxmt") { failures.append("profiles: game-gfx parsing") }
-        progress.guestLine("game-gfx 42 unknown")
-        if event != .gfx(appid: 42, gfx: "dxmt") { failures.append("profiles: invalid gfx accepted") }
+        let paths: [(String, GuestGraphicsPath)] = [("dxmt", .dxmt), ("vulkan", .vulkan), ("gptk", .gptk)]
+        for (wire, path) in paths {
+            progress.guestLine("game-gfx 42 \(wire)")
+            if event != .gfx(appid: 42, path: path) { failures.append("profiles: game-gfx parsing for \(wire)") }
+        }
+        progress.guestLine("game-gfx 42 future-path")
+        if event != .gfx(appid: 42, path: nil) { failures.append("profiles: unknown graphics path was not invalidated") }
         return failures
     }
 }
@@ -101,18 +104,16 @@ struct GameRecommendation: Decodable {
     struct Response: Decodable { let recommended: GameRecommendation? }
 }
 
-/// Lifetime is one Games tab opening; failed lookups are quiet and are not retried while open.
-/// A lookup tells the statistics service which game this Mac has and its RAM/GPU/P-core counts,
-/// so it runs only while Settings `shareGameStats` is on (the user agreed to talk to the service).
+/// Lifetime is one Games tab opening. A lookup sends the appid and this Mac's limits to the
+/// statistics service, so it runs only when the player asks for it (Get Recommendation), never
+/// on its own; a failed lookup can be asked for again.
 final class GameRecommendations: ObservableObject {
-    enum State { case loading, unavailable, sharingOff, found(GameRecommendation) }
+    enum State { case loading, unavailable, found(GameRecommendation) }
     @Published private(set) var rows: [Int: State] = [:]
     private var generation = UUID()
     func reset() { generation = UUID(); rows = [:] }
-    /// `sharing`: Settings `shareGameStats`; off = no request, the row says why.
-    func fetch(_ appid: Int, sharing: Bool) {
-        guard rows[appid] == nil else { return }
-        guard sharing else { rows[appid] = .sharingOff; return }
+    func fetch(_ appid: Int) {
+        if case .loading = rows[appid] { return }
         guard let base = ProcessInfo.processInfo.environment[GameStatsStore.urlEnv].flatMap(URL.init(string:))
                 ?? (Bundle.main.object(forInfoDictionaryKey: "SteamacGameStatsURL") as? String).flatMap(URL.init(string:)),
               var c = URLComponents(url: base.appendingPathComponent("v1/games/\(appid)"), resolvingAgainstBaseURL: false) else {

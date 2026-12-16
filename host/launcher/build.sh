@@ -12,7 +12,7 @@
 # catalog with the code), reports untranslated keys and compiles both catalogs to
 # work/out/<lang>.lproj (next to the dev binary) and the .app's Resources (bundle.sh).
 #
-# libkrun (v1.19.6 C API, built with GPU=1 INPUT=1 BLK=1 NET=1) is taken from
+# libkrun (v1.19.8 C API, built with GPU=1 INPUT=1 BLK=1 NET=1) is taken from
 # $KRUN_PREFIX (default: work/out/host, produced by host/libkrun). The binary's rpath is
 # @executable_path/host/lib (= work/out/host/lib) first, then $KRUN_PREFIX/lib.
 set -euo pipefail
@@ -85,9 +85,10 @@ DSYMS="$OUT/dSYMs"
 rm -rf "$DSYMS.new"
 mkdir -p "$DSYMS.new"
 dsymutil "$BIN" -o "$DSYMS.new/steamac-vm.dSYM"
-for lib in libkrun.1.dylib libvirglrenderer.1.dylib libMoltenVK.dylib libvulkan_kosmickrisp.dylib; do
-    [[ -f "$KRUN_PREFIX/lib/$lib" ]] || continue
-    dsymutil "$KRUN_PREFIX/lib/$lib" -o "$DSYMS.new/$lib.dSYM" 2>&1 | grep -v 'no debug symbols in executable' >&2 || true
+for component in lib/{libkrun.1,libvirglrenderer.1,libMoltenVK,libvulkan_kosmickrisp,libd3dmetal-native}.dylib \
+                 libexec/virgl_render_server; do
+    [[ -f "$KRUN_PREFIX/$component" ]] || continue
+    dsymutil "$KRUN_PREFIX/$component" -o "$DSYMS.new/${component##*/}.dSYM" 2>&1 | grep -v 'no debug symbols in executable' >&2 || true
 done
 rm -rf "$DSYMS"
 mv "$DSYMS.new" "$DSYMS"

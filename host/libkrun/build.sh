@@ -1,11 +1,11 @@
 #!/bin/sh
-# Build libkrun v1.19.6 + steamac patches for the macOS launcher.
+# Build libkrun v1.19.8 + steamac patches for the macOS launcher.
 #
 #   host/libkrun/build.sh        build/refresh work/out/host/{lib,include}
 #   host/libkrun/build.sh clean  drop the source/build tree (next build is from scratch)
 #
 # Inputs (all pinned):
-#   libkrun        tag v1.19.6 (227b2de6), github.com/libkrun/libkrun
+#   libkrun        tag v1.19.8 (c4d283c2), github.com/libkrun/libkrun
 #   patches/       applied in order (git format-patch series, see each header)
 #   virglrenderer  host/virglrenderer/build.sh output in work/out/host (built first if
 #                  missing); Venus over the steamac MoltenVK (host/moltenvk)
@@ -13,42 +13,65 @@
 #   libepoxy       host/libepoxy/build.sh output (built first if missing)
 #   Homebrew       dtc, xz, lld (init cross-link), pkgconf
 #
-# Features: make GPU=1 BLK=1 NET=1 INPUT=1 SND=1. v1.19.6 has no TIMESYNC make flag (the
+# Features: make GPU=1 BLK=1 NET=1 INPUT=1 SND=1. v1.19.8 has no TIMESYNC make flag (the
 # vsock timesync is always built). SND on macOS uses the CoreAudio virtio-snd backend from
-# patch 0014 (no PipeWire); its debug knob STEAMAC_SND_DUMP=/path.wav records the playback
-# guest PCM before speaker mapping (patch 0017 detects and routes output speakers).
-# GPU also has the wmtr context type (patch 0018, capset 30) for a host executor library; it
+# patch 0009 (no PipeWire); its debug knob STEAMAC_SND_DUMP=/path.wav records the playback
+# guest PCM before speaker mapping (patch 0012 detects and routes output speakers).
+# GPU also has the wmtr context type (patch 0013, capset 30) for a host executor library; it
 # exists only with STEAMAC_WMTR=1 and a loadable STEAMAC_WMTR_LIB, so by default nothing changes.
-# Patch 0019 logs the block id/path and concrete initialization error behind -EINVAL
+# Patch 0014 logs the block id/path and concrete initialization error behind -EINVAL
 # (STEAMAC-15), so inaccessible, locked and malformed disks are distinguishable.
-# Patch 0020 adds a DisplayID timing when the legacy EDID clock cannot hold the
+# Patch 0015 adds a DisplayID timing when the legacy EDID clock cannot hold the
 # requested refresh (e.g. 3840x2160 at 240 Hz); legacy modes retain their base EDID.
-# Patch 0021 adds the required DisplayID 1.3 Display Parameters block while
+# Patch 0016 adds the required DisplayID 1.3 Display Parameters block while
 # preserving the high-refresh timing bytes and legacy EDID output.
-# Patch 0022 distinguishes local virtio-net socket bind failures from proxy connect
+# Patch 0017 distinguishes local virtio-net socket bind failures from proxy connect
 # failures, retaining endpoint paths and errno (STEAMAC-82: eth0 Binding(ENOSPC)
 # was ambiguous). It does not retry or change activation failure behavior.
-# Patch 0023 exposes a non-realtime guest playback tap for Moonlight, before host
+# Patch 0018 exposes a non-realtime guest playback tap for Moonlight, before host
 # volume/mute and physical speaker mapping; unregister waits for pending delivery.
-# Patch 0024 isolates microphone/TCC work from playback and virtio's control queue.
+# Patch 0019 isolates microphone/TCC work from playback and virtio's control queue.
 # Capture START has a 200 ms deadline and returns IO_ERR on device/permission failure;
 # late starts are canceled, STOP never waits for HAL, RELEASE returns queued buffers.
 # test/capture-guest.sh checks repeated capture failure/recovery and surviving playback
 # inside a fresh throwaway VM; unavailable input is an ordinary logged audio error.
-# Patch 0025 bumps imago to 0.2.6 (libkrun/libkrun#980, the open 1.19.8 cherry-picks).
-# imago 0.2.3 shrinks a raw image when a discard or write-zeroes reaches its last
-# byte (libkrun/libkrun#949). steamos.img keeps the backup GPT after home, so this
-# is hardening, not a fix for observed data loss on steamac's layout. It also
-# protects future guest-wide discard and the planned Reclaim Disk Space (#78).
-# Patches 0026-0030 (this fork) bound guest-controlled virtio input:
-# 0026 refuses RESOURCE_MAP_BLOB of a resource that is already mapped (a second map orphaned the
+# Patch 0020 is upstream's 92d19994 from stable-1.19.x (after v1.19.8): without it the
+# gpu unit tests of v1.19.8 do not compile.
+# Patch 0021 replaces CaptureWorker's 1-slot sync_channel with a Mutex+Condvar
+# mailbox so repeated STOP/RELEASE/PREPARE stops coalesce instead of failing the
+# following START with "capture worker is busy" while AudioOutputUnitStop runs.
+# Patch 0022 also adds the DisplayID timing when a side is above 4095 pixels, the base
+# EDID's 12-bit limit (e.g. 5120x1440, #112). The base DTD keeps the largest mode with
+# the same aspect ratio. Resizes accept up to 8192 pixels, Linux virtio-gpu's mode limit.
+# v1.19.8 already has what patches 0001, 0002, 0004, 0005, 0006 and 0025 of the v1.19.6
+# series added: VIRTIO_GPU_F_BLOB_ALIGNMENT, the SME mask on every vCPU, the virtio-input
+# select/subsel and ABS_INFO fixes, the scanout-area read and imago 0.2.6.
+# Patch 0023 logs a virtio-snd control request still running after the guest's 1 s timeout,
+# while it is blocked, with the CoreAudio step it is in, and slow finished ones with their
+# slowest step (STEAMAC-DA: PCM_PREPARE timeouts with no host line). It also creates the
+# playback output unit while the guest boots: a cold CoreAudio took 2 s for it here, and the
+# guest timed out its first PREPARE.
+# Patch 0024 uses Hypervisor-backed guest RAM to avoid charging anonymous pages twice
+# on macOS (libkrun#938). Free-page reporting uses the same backing when replacing blocks.
+# Patch 0025 updates the macOS VMM test fixtures for the vCPU pause state and display API.
+# Patch 0026 turns a capture START the host cannot honor (microphone permission denied,
+# restricted or still pending, no input device) into a stream that records silence at its
+# rate, as macOS gives an app without microphone access. 0019's IO_ERR put PipeWire's node
+# into an error state, crashed WirePlumber and dropped the game's playback.
+# STEAMAC_SND_CAPTURE_SILENCE=0 restores IO_ERR.
+# Patch 0027 routes Neptune contexts to virglrenderer and advertises capset 7
+# only when the experimental renderer supports it.
+# Patches 0028-0032 (this fork) bound guest-controlled virtio input:
+# 0028 refuses RESOURCE_MAP_BLOB of a resource that is already mapped (a second map orphaned the
 # first guest mapping, and UNREF then freed host pages the guest still mapped).
-# 0027 limits Rutabaga2D resources to 2D textures of 1..=16384 x 1..=16384 (checked stride/size).
-# 0028 ignores virtio-console PORT_READY/PORT_OPEN for port ids past the configured ports.
-# 0029 converts CoreAudio capture in passes of at most 64 KiB, not one guest-sized allocation.
-# 0030 updates virtio-gpu scanout bits only after SET_SCANOUT validated and configured the new
+# 0029 limits Rutabaga2D resources to 2D textures of 1..=16384 x 1..=16384 (checked stride/size),
+# above 0022's 8192-pixel display limit.
+# 0030 ignores virtio-console PORT_READY/PORT_OPEN for port ids past the configured ports.
+# 0031 converts CoreAudio capture in passes of at most 64 KiB, not one guest-sized allocation
+# (0026's silent capture already writes in 4 KiB pieces).
+# 0032 updates virtio-gpu scanout bits only after SET_SCANOUT validated and configured the new
 # resource, and clears (not toggles) the previous resource's bit.
-# Patch 0031 (this fork) confines the macOS virtio-fs server (the optional shared folder) to its
+# Patch 0033 (this fork) confines the macOS virtio-fs server (the optional shared folder) to its
 # directory: guest names must be one directory entry (empty, ".", ".." and "/" fail with EINVAL),
 # and calls on an existing inode never follow a symlink (open O_NOFOLLOW, fchmodat/xattr NOFOLLOW,
 # linkat without AT_SYMLINK_FOLLOW, statfs of a symlink fails). Before, a guest that drives the
@@ -69,8 +92,8 @@
 set -eu
 
 REPO=https://github.com/libkrun/libkrun.git
-TAG=v1.19.6
-COMMIT=227b2de6ed323fe180e02f871c5f325a90c13cc2
+TAG=v1.19.8
+COMMIT=c4d283c233bc0ae1993c289ec2a1b4da2242f1f8
 RUST_TOOLCHAIN=${RUST_TOOLCHAIN:-1.90.0}
 BREW_DEPS="dtc xz lld pkgconf"
 export MACOSX_DEPLOYMENT_TARGET=15.0 # rustc and cc build scripts inherit this target
@@ -138,15 +161,24 @@ done
 	cd src/devices
 	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
 		cargo test -q --features gpu --lib -- virtio::gpu
-	# The shared folder stays inside its directory (patch 0031; same test binary as above).
+	# The shared folder stays inside its directory (patch 0033; same test binary as above).
 	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
 		cargo test -q --features gpu --lib -- virtio::fs::macos
+	# Control messages for ports that do not exist are ignored (patch 0030; same test binary).
+	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
+		cargo test -q --features gpu --lib -- virtio::console
 	# Speaker detection/config consistency, PCM permutations, height routing and downmix.
 	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
 		cargo test -q --features snd --test macos_audio
 	# Blocked capture setup must time out; late starts stop, and errors complete promptly.
 	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
 		cargo test -q --features snd --test macos_capture
+	# Silent capture is paced at the stream's rate, in whole frames.
+	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
+		cargo test -q --features snd --test macos_capture_silence
+	# A blocked control request is reported once while blocked, with its own step.
+	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
+		cargo test -q --features snd --test macos_control_watchdog
 	# A missing proxy identifies connect (not bind), its endpoint path and errno.
 	RUSTFLAGS="-L native=$out/lib -C link-args=-Wl,-rpath,$out/lib" \
 		cargo test -q --features net --lib -- missing_proxy_reports_connect_operation_and_peer_path
@@ -155,11 +187,13 @@ done
 	# teardown, command checks).
 	cd ../rutabaga_gfx
 	cargo test -q --lib -- wmtr
+	# Rutabaga2D refuses resources it cannot represent (patch 0029).
+	cargo test -q --lib -- rutabaga_2d_refuses_bad_resource_parameters
 )
 
 # --- install (temp file + rename for every output)
 lib=$out/lib/libkrun.1.dylib
-cp "$src/target/release/libkrun.1.19.6.dylib" "$lib.tmp"
+cp "$src/target/release/libkrun.1.19.8.dylib" "$lib.tmp"
 install_name_tool -id @rpath/libkrun.1.dylib "$lib.tmp"
 codesign --force -s - "$lib.tmp"
 mv -f "$lib.tmp" "$lib"
@@ -167,7 +201,9 @@ ln -sfh libkrun.1.dylib "$out/lib/libkrun.dylib.tmp"
 mv -f "$out/lib/libkrun.dylib.tmp" "$out/lib/libkrun.dylib"
 cp "$src/libkrun.pc" "$out/lib/pkgconfig/libkrun.pc.tmp"
 mv -f "$out/lib/pkgconfig/libkrun.pc.tmp" "$out/lib/pkgconfig/libkrun.pc"
+# Keep unchanged header timestamps so Swift can reuse its imported C module.
 for h in libkrun.h libkrun_display.h libkrun_input.h; do
+	[ ! -L "$out/include/$h" ] && cmp -s "$src/include/$h" "$out/include/$h" && continue
 	cp "$src/include/$h" "$out/include/$h.tmp"
 	mv -f "$out/include/$h.tmp" "$out/include/$h"
 done
