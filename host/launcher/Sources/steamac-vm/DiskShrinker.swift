@@ -664,7 +664,11 @@ enum DiskShrinker {
             try Data("failed \(reported)".utf8).write(to: URL(fileURLWithPath: resultFile))
             check(readResult(path: resultFile) == "failed \(reported)", "a bounded reason passes the supervisor unchanged")
             try Data(("failed " + noisy).utf8).write(to: URL(fileURLWithPath: resultFile))
-            check(readResult(path: resultFile).map(bounded) == true, "the supervisor bounds shrink-result itself")
+            // readResult allows the 64 characters of "failed " and a bounded reason's suffix on top.
+            check(readResult(path: resultFile).map { text in
+                text.count < BootProgress.fatalReasonLimit + 64 + 40
+                    && !text.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+            } == true, "the supervisor bounds shrink-result itself")
             try Data("done".utf8).write(to: URL(fileURLWithPath: resultFile))
             check(readResult(path: resultFile) == "done", "shrink-result done is read as is")
         } catch {
