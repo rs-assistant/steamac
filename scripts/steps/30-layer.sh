@@ -5,7 +5,8 @@
 # Contents: guest/layer/usr (steamac files) + work/out/mesa-venus/usr (Venus
 # ICDs, the patched zink GL stack and the x86_64 fault reporter from
 # guest/mesa; required unless ALLOW_NO_VENUS=1) + the direct Neptune payload
-# from guest/neptune + the fx-progress-agent binary built by step 25.
+# from guest/neptune when an opt-in GPTK build made it (STEAMAC_GPTK=1, see build.sh)
+# + the fx-progress-agent binary built by step 25.
 set -euo pipefail
 . /src/scripts/config.env
 
@@ -49,16 +50,24 @@ if [[ -d $ST/usr/lib/steamac/dxmt ]]; then
     echo "[layer] included DXMT from $DXMT ($dxmt_info)"
 fi
 
-# Only the direct Neptune client for D3D11/12; no Dozen or host framework files.
+# Only the direct Neptune client for D3D11/12; no Dozen or host framework files. Optional: GPTK
+# is not built by default (it lets the guest hand D3DMetal raw host pointers), so the layer has
+# it only when an opt-in build left work/out/neptune-payload; scripts/guest-artifacts.py binds
+# its presence (receipt + bytes) or its absence. stage-d3dmetal-tool.py only runs with
+# steamac.gptk=1, which a launcher without the GPTK worker never sets.
 NEPTUNE=/work/out/neptune-payload
 neptune_target=$ST/usr/lib/steamac/neptune-payload
-for f in x86_64-windows/{d3d11,dxgi,d3d12,nptunix}.dll aarch64-windows/nptunix.dll aarch64-unix/nptunix.so; do
-    [[ -f $NEPTUNE/$f && -s $NEPTUNE/$f && ! -L $NEPTUNE/$f ]] \
-        || { echo "[layer] missing or invalid $NEPTUNE/$f: run guest/neptune/build.sh" >&2; exit 1; }
-    install -D -m 0644 "$NEPTUNE/$f" "$neptune_target/$f"
-done
-neptune_info=$(cd "$neptune_target" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
-echo "[layer] included Neptune from $NEPTUNE ($neptune_info)"
+neptune_info=ABSENT
+[[ ! -L $NEPTUNE ]] || { echo "[layer] $NEPTUNE is a symlink" >&2; exit 1; }
+if [[ -e $NEPTUNE ]]; then
+    for f in x86_64-windows/{d3d11,dxgi,d3d12,nptunix}.dll aarch64-windows/nptunix.dll aarch64-unix/nptunix.so; do
+        [[ -f $NEPTUNE/$f && -s $NEPTUNE/$f && ! -L $NEPTUNE/$f ]] \
+            || { echo "[layer] missing or invalid $NEPTUNE/$f: rerun guest/neptune/build.sh (GPTK opt-in) or remove $NEPTUNE" >&2; exit 1; }
+        install -D -m 0644 "$NEPTUNE/$f" "$neptune_target/$f"
+    done
+    neptune_info=$(cd "$neptune_target" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+    echo "[layer] included Neptune from $NEPTUNE ($neptune_info)"
+fi
 
 # Fossilize's replayer for steam-shader-precache (pipelines compiled into the Mac's caches while no
 # game runs), staged in /work/out/fossilize by guest/fossilize/build.sh. Optional: without it the

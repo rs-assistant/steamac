@@ -258,10 +258,14 @@ SSH は 1 つのスイッチで切り替えます: **Settings → Advanced → E
 
 ## D3DMetal (GPTK)
 
-通常ビルドではゲストレイヤーに Neptune クライアント、アプリに Intel ワーカーとアダプターが含まれます。
-Apple のフレームワークはビルドには不要で、同梱しません。[設定で GPTK を有効にする](settings.md#gptk)。
-SteamOS ディスクなしでビルドするには `./build.sh guest-artifacts`、次に `./build.sh host` を実行します。
-`./build.sh d3dmetal` はコンポーネントのみを再ビルドします。配布用にはレイヤーとアプリを再ビルドしてください。
+この fork は既定で GPTK をビルドも同梱もしません。有効にすると、ゲストから送られる D3D12 ディスクリプター
+ハンドルが、サンドボックスのない Intel ワーカー内で D3DMetal により Mac 側のポインターとして使われるためです。
+既定のビルドではレイヤーに Neptune クライアントがなく、アプリに Intel ワーカーとアダプターもなく、設定では
+GPTK が含まれていないと表示されます。意図して使う場合は (Docker と Rosetta が必要) 各ステップに
+`STEAMAC_GPTK=1` を付けます: `STEAMAC_GPTK=1 ./build.sh guest-artifacts`、次に
+`STEAMAC_GPTK=1 ./build.sh host` (または `STEAMAC_GPTK=1 ./build.sh`)。Apple のフレームワークはビルドには
+不要で、同梱しません。[設定で GPTK を有効にする](settings.md#gptk)。`./build.sh d3dmetal` はコンポーネントのみを
+再ビルドするので、上記の `STEAMAC_GPTK=1` ビルドで同梱します。`STEAMAC_GPTK=1` なしのビルドはそれらを再び削除します。
 
 Windows Vulkan と D3D9 には別途 [Dozen](../../guest/neptune/dozen/README.md) と DXIL が必要です。
 診断時には VM を停止してください。D3D11/12 のみなら `DOZEN_DIR` は設定しません。

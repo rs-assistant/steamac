@@ -220,10 +220,13 @@ SSH 一键开关：**设置 → 高级 → 启用 SSH**（或 `--ssh-port N` /
 
 ## D3DMetal (GPTK)
 
-普通构建会将 Neptune 客户端放入客户机层，将 Intel 工作进程和适配器打包进应用。
-构建时不需要 Apple 的框架，也不会分发该框架。[在设置中启用 GPTK](settings.md#gptk)。
-如不创建 SteamOS 磁盘，请依次运行 `./build.sh guest-artifacts` 和 `./build.sh host`。
-`./build.sh d3dmetal` 只重新构建组件，打包前还需重建客户机层和应用。
+本 fork 默认不构建也不分发 GPTK：启用后，客户机传来的 D3D12 描述符句柄会被 D3DMetal 当作 Mac 上的
+内存指针直接使用，而处理它的 Intel 工作进程没有沙盒。默认构建的客户机层不含 Neptune 客户端，应用不含
+Intel 工作进程和适配器，设置中会显示此版本不包含 GPTK。如确需构建（需要 Docker 和 Rosetta），请为每一步
+设置 `STEAMAC_GPTK=1`：先运行 `STEAMAC_GPTK=1 ./build.sh guest-artifacts`，再运行
+`STEAMAC_GPTK=1 ./build.sh host`（或 `STEAMAC_GPTK=1 ./build.sh`）。构建时不需要 Apple 的框架，也不会分发该框架。
+[在设置中启用 GPTK](settings.md#gptk)。`./build.sh d3dmetal` 只重新构建组件，需用上述 `STEAMAC_GPTK=1`
+构建打包；不带 `STEAMAC_GPTK=1` 的构建会再次删除它们。
 
 Windows Vulkan 和 D3D9 仍需单独构建 [Dozen](../../guest/neptune/dozen/README.md) 并提供 DXIL 库。
 诊断前请关闭虚拟机；仅使用 D3D11/12 时不要设置 `DOZEN_DIR`：

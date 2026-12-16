@@ -183,8 +183,7 @@ final class VM {
             unsetenv("STEAMAC_WMTR_LIB")
             unsetenv("WMTR_PRESENT")
         }
-        GPTK.configure(o.gptk)
-        if o.gptk != nil { log("gpu: GPTK enabled (Neptune → D3DMetal)") }
+        if GPTK.configure(o.gptk) { log("gpu: GPTK enabled (Neptune → D3DMetal)") }
         let flags = o.gpuFlags ?? (STEAMAC_VIRGL_VENUS | STEAMAC_VIRGL_NO_VIRGL)
         log("gpu: virgl flags \(String(format: "0x%08x", flags)) (\(o.gpuFlags == nil ? "default" : "command-line override"))")
         try krun("krun_set_gpu_options2", krun_set_gpu_options2(ctx, flags, UInt64(o.shmMiB) << 20))

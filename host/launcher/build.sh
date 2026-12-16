@@ -85,8 +85,10 @@ DSYMS="$OUT/dSYMs"
 rm -rf "$DSYMS.new"
 mkdir -p "$DSYMS.new"
 dsymutil "$BIN" -o "$DSYMS.new/steamac-vm.dSYM"
-for component in lib/{libkrun.1,libvirglrenderer.1,libMoltenVK,libvulkan_kosmickrisp,libd3dmetal-native}.dylib \
-                 libexec/virgl_render_server; do
+components=(lib/{libkrun.1,libvirglrenderer.1,libMoltenVK,libvulkan_kosmickrisp}.dylib)
+# GPTK's Intel pieces are bundled only by an opt-in build (STEAMAC_GPTK=1, see bundle.sh).
+[[ ${STEAMAC_GPTK:-} == 1 ]] && components+=(lib/libd3dmetal-native.dylib libexec/virgl_render_server)
+for component in "${components[@]}"; do
     [[ -f "$KRUN_PREFIX/$component" ]] || continue
     dsymutil "$KRUN_PREFIX/$component" -o "$DSYMS.new/${component##*/}.dSYM" 2>&1 | grep -v 'no debug symbols in executable' >&2 || true
 done

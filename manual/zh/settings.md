@@ -97,6 +97,9 @@ Application Support 文件夹中，只继续由它发起的恢复日志；磁盘
 
 ### GPTK
 
+本 fork 的默认构建不包含 GPTK：该区块显示为停用，`--gptk` 也会被拒绝。只有使用 `STEAMAC_GPTK=1`
+构建的版本才包含它（原因见[构建](building.md#d3dmetal-gptk)）。
+
 **设置 → 高级 → 允许 GPTK** 是默认关闭的实验性功能。SteamOS 可向以你的 Mac 用户身份运行的进程发送图形指令，
 因此只应为可信的虚拟机启用此功能。
 

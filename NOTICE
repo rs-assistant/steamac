@@ -81,10 +81,11 @@ Agreement for SteamOS and Steam Client Back-Up Image and the Steam Subscriber Ag
 Third-party software distributed in the app (FX Steam Launcher.app/Contents/Resources/licenses):
 libkrun, virglrenderer, MoltenVK, libepoxy, gvproxy, desync, zstd, ENet, nanors, sentry-cocoa, Sparkle, DXMT, LLVM, wmtr,
 the Linux kernel, busybox, dosfstools, e2fsprogs, btrfs-progs, Mesa and their dependencies, each
-under its own license. The app also includes UTM's d3dmetal-native adapter (MIT), its
-directx-native dependency (Apache-2.0), and Neptune's virglrenderer server and Mesa guest
-components (MIT with Apache-2.0 generated protocol code), Copyright 2026 Turing Software LLC
-and upstream contributors. The notices index records the source revisions.
+under its own license. An app built with STEAMAC_GPTK=1 (not the default) also includes UTM's
+d3dmetal-native adapter (MIT), its directx-native dependency (Apache-2.0), and Neptune's
+virglrenderer server and Mesa guest components (MIT with Apache-2.0 generated protocol code),
+Copyright 2026 Turing Software LLC and upstream contributors. The notices index records the
+source revisions.
 Complete corresponding source for the GPL and LGPL components of each release is attached
 to that release on GitHub (FX-Steam-Launcher-<version>-gpl-sources.tar).
 

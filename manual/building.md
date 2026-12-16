@@ -270,10 +270,14 @@ status.
 
 ## D3DMetal (GPTK)
 
-The normal build includes the Neptune client in the guest layer and the Intel worker and adapter
-in the app. It does not need or redistribute Apple's framework. [Enable GPTK in Settings](settings.md#gptk).
-For a build without a SteamOS disk, run `./build.sh guest-artifacts` then `./build.sh host`.
-`./build.sh d3dmetal` only rebuilds components; rebuild the layer and app to package them.
+This fork does not build or ship GPTK by default: with it on, the guest's D3D12 descriptor handles
+reach D3DMetal as host pointers in an unsandboxed Intel worker. A default build has no Neptune
+client in the layer and no Intel worker or adapter in the app, and Settings shows GPTK as not
+included. To build it on purpose (needs Docker and Rosetta), set `STEAMAC_GPTK=1` for every step:
+`STEAMAC_GPTK=1 ./build.sh guest-artifacts` then `STEAMAC_GPTK=1 ./build.sh host` (or
+`STEAMAC_GPTK=1 ./build.sh`). It does not need or redistribute Apple's framework.
+[Enable GPTK in Settings](settings.md#gptk). `./build.sh d3dmetal` only rebuilds the components;
+package them with the `STEAMAC_GPTK=1` builds above. A build without `STEAMAC_GPTK=1` removes them again.
 
 The [optional Dozen path](../guest/neptune/dozen/README.md) for Windows Vulkan and D3D9 still requires
 separate DXIL libraries. For diagnostics with a stopped VM, leave `DOZEN_DIR` unset for D3D11/12:

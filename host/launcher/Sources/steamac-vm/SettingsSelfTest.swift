@@ -250,6 +250,23 @@ enum SettingsSelfTest {
         func check(_ ok: Bool, _ name: String) {
             if !ok { failures.append("GPTK: \(name)") }
         }
+        // Without the worker and adapter (a default build ships neither) GPTK stays off,
+        // whatever the framework path, and libkrun gets none of its variables.
+        let noWorker = NSTemporaryDirectory() + "No GPTK worker \(UUID().uuidString)"
+        let withoutWorker = GPTK(framework: missing, worker: noWorker + "/virgl_render_server",
+                                 adapter: noWorker + "/libd3dmetal-native.dylib")
+        check(withoutWorker.unavailableReason == GPTK.notIncludedReason, "missing worker not reported as a build without GPTK")
+        check(!GPTK.configure(withoutWorker) && getenv("RENDER_SERVER_EXEC_PATH") == nil && getenv("STEAMAC_NEPTUNE") == nil,
+              "missing worker configured libkrun")
+        if AppBundle.releaseDefaults {
+            let fromEnvironment = GPTK(framework: missing, overrides: ["RENDER_SERVER_EXEC_PATH": noWorker,
+                                                                       "NPT_D3D12_LIBRARY_PATH": noWorker])
+            check(fromEnvironment.worker == GPTK.builtInWorker && fromEnvironment.adapter == GPTK.builtInAdapter,
+                  "app took the worker or adapter from the environment")
+        }
+        // A missing framework in a build with GPTK; the missing build otherwise. Either keeps it off.
+        let expected = GPTK(framework: missing).unavailableReason ?? "(available)"
+        check(GPTK.isIncluded || expected == GPTK.notIncludedReason, "build without GPTK not reported first")
         do {
             settings.noteBoot(overrides: [:], autoCapture: nil)
             settings.gptkFramework = missing
@@ -265,11 +282,15 @@ enum SettingsSelfTest {
                 _ = try Options.resolve(base + ["--gptk", missing], settings: saved)
                 failures.append("GPTK: accepted an invalid explicit framework")
             } catch let error as OptionError {
-                check(error.localizedDescription.contains("--gptk"), "wrong framework error")
+                check(error.localizedDescription.contains("--gptk: \(expected)"), "wrong framework error")
             }
             settings.resetAll()
             let reset = LauncherSettings()
             check(!reset.gptk && reset.gptkFramework.isEmpty, "reset retained GPTK")
+            // `control set gptk 1` cannot turn it on in a build without GPTK.
+            check(settings.set("gptk", "1") == GPTK.isIncluded && settings.gptk == GPTK.isIncluded,
+                  "control set gptk in a build \(GPTK.isIncluded ? "with" : "without") GPTK")
+            settings.resetAll()
         } catch { failures.append("GPTK: \(error)") }
         return failures
     }

@@ -385,7 +385,8 @@ struct Options {
                            (default: Settings > Advanced "Allow DXMT", off unless changed)
       --no-wmtr            the guest gets no wmtr context type for this run
       --gptk PATH          enable SteamMac D3DMetal for this boot using Apple's D3DMetal.framework at PATH
-                           (experimental, needs Rosetta and Proton 11 ARM64; default: Settings > Advanced, off)
+                           (experimental, needs Rosetta and Proton 11 ARM64; default: Settings > Advanced, off;
+                           only in a build made with STEAMAC_GPTK=1, see manual/building.md)
       --no-gptk            disable GPTK for this boot even if enabled in Settings
       --no-free-page-replace  keep the RAM that SteamOS frees charged to this Mac (libkrun's default
                            madvise()); by default it is replaced with fresh memory and given back
@@ -773,7 +774,12 @@ struct Options {
             ov[.gptk] = flag
             ov[.gptkFramework] = flag
         } else if s.gptk {
-            gptk = GPTK(framework: s.gptkFramework)
+            // A build without GPTK never reads the saved framework path.
+            if GPTK.isIncluded {
+                gptk = GPTK(framework: s.gptkFramework)
+            } else if !isSelftest {
+                log("gpu: GPTK off: this build does not include GPTK; the saved setting is ignored")
+            }
         }
         if given("--no-sound") { ov[.soundEnabled] = "--no-sound" } else { sound = s.soundEnabled }
         if given("--share") || given("--no-share") {

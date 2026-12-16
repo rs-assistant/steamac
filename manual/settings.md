@@ -118,6 +118,9 @@ For tests: `STEAMAC_DEFAULTS_DOMAIN=<domain>` substitutes the settings domain; `
 
 ### GPTK
 
+This fork's default builds do not include GPTK: the section is shown disabled, and `--gptk` is refused.
+Only a build made with `STEAMAC_GPTK=1` has it ([Building](building.md#d3dmetal-gptk) says why).
+
 **Settings → Advanced → Allow GPTK** is experimental and off by default. Enable it only for a trusted VM:
 SteamOS can send graphics commands to a process running as your Mac user.
 

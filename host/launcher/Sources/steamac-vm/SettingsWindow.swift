@@ -1578,31 +1578,44 @@ private struct AdvancedTab: View {
                 }
             }
             Section {
-                Toggle(isOn: Binding(get: { settings.gptk }, set: { enabled in
-                    if enabled && !GPTK.validFramework(settings.gptkFramework) {
-                        chooseGPTK()
-                    } else {
-                        settings.gptk = enabled
-                    }
-                })) {
-                    Label2(title: "Allow GPTK (D3D11 and D3D12)",
-                           detail: String(localized: "Requires Rosetta and your own D3DMetal.framework from Apple. After restarting the VM, select SteamMac D3DMetal in the game’s Steam compatibility settings. Only enable this for a trusted VM: games send graphics commands to a process on your Mac."),
-                           now: false, key: .gptk, experimental: true)
-                }
-                if settings.gptk {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(verbatim: (settings.gptkFramework as NSString).abbreviatingWithTildeInPath)
-                                .font(.callout).foregroundStyle(.secondary)
-                                .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-                            Spacer()
-                            Button("Choose Framework…") { chooseGPTK() }
+                if !GPTK.isIncluded {
+                    // Default builds leave GPTK out (manual/building.md): nothing to turn on.
+                    Toggle(isOn: .constant(false)) {
+                        HStack(spacing: 6) {
+                            Text("Allow GPTK (D3D11 and D3D12)")
+                            ExperimentalBadge()
                         }
-                        if let reason = GPTK(framework: settings.gptkFramework).unavailableReason {
-                            Text("GPTK will stay off. \(reason)").font(.caption).foregroundStyle(.red)
+                    }
+                    .disabled(true)
+                    Text(verbatim: GPTK.notIncludedDetail)
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Toggle(isOn: Binding(get: { settings.gptk }, set: { enabled in
+                        if enabled && !GPTK.validFramework(settings.gptkFramework) {
+                            chooseGPTK()
                         } else {
-                            Text("Requires Proton 11.0 (ARM64). GPTK uses a separate prefix. Back up local saves before switching.")
-                                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            settings.gptk = enabled
+                        }
+                    })) {
+                        Label2(title: "Allow GPTK (D3D11 and D3D12)",
+                               detail: String(localized: "Requires Rosetta and your own D3DMetal.framework from Apple. After restarting the VM, select SteamMac D3DMetal in the game’s Steam compatibility settings. Only enable this for a trusted VM: games send graphics commands to a process on your Mac."),
+                               now: false, key: .gptk, experimental: true)
+                    }
+                    if settings.gptk {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(verbatim: (settings.gptkFramework as NSString).abbreviatingWithTildeInPath)
+                                    .font(.callout).foregroundStyle(.secondary)
+                                    .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                                Spacer()
+                                Button("Choose Framework…") { chooseGPTK() }
+                            }
+                            if let reason = GPTK(framework: settings.gptkFramework).unavailableReason {
+                                Text("GPTK will stay off. \(reason)").font(.caption).foregroundStyle(.red)
+                            } else {
+                                Text("Requires Proton 11.0 (ARM64). GPTK uses a separate prefix. Back up local saves before switching.")
+                                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     }
                 }

@@ -100,6 +100,9 @@ Shrink Disk は home の容量を減らします。Reclaim Disk Space は容量�
 
 ### GPTK
 
+この fork の既定のビルドには GPTK が含まれません。この項目は無効表示になり、`--gptk` も拒否されます。
+`STEAMAC_GPTK=1` で作ったビルドにだけ含まれます (理由は[ビルド](building.md#d3dmetal-gptk)を参照)。
+
 **Settings → Advanced → Allow GPTK** は既定で無効の実験的機能です。SteamOS から Mac のユーザー権限で
 動作するプロセスに描画コマンドを送るため、信頼できる VM だけで有効にしてください。
 

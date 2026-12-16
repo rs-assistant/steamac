@@ -69,19 +69,30 @@ if [[ $sentry_upload == 1 ]]; then
 fi
 # An already assembled app is not an escape hatch around required components
 # and guest provenance. Check it before touching dist/.
-[[ -s "$SRC/Contents/Resources/virgl_render_server" && -x "$SRC/Contents/Resources/virgl_render_server" \
-   && $(lipo -archs "$SRC/Contents/Resources/virgl_render_server") == x86_64 ]] \
-    || die "missing or invalid Neptune render worker in $SRC (rebuild the app)"
-[[ -s "$SRC/Contents/Frameworks/libd3dmetal-native.dylib" \
-   && $(lipo -archs "$SRC/Contents/Frameworks/libd3dmetal-native.dylib") == x86_64 ]] \
-    || die "missing or invalid D3DMetal adapter in $SRC (rebuild the app)"
-for notice in virglrenderer-Neptune/COPYING virglrenderer-Neptune/LICENSE-neptune-protocol \
-              virglrenderer-Neptune-directx-native/LICENSE d3dmetal-native/LICENSE \
-              d3dmetal-native-directx-native/LICENSE Neptune-guest/docs/license.rst \
-              Neptune-guest/licenses/MIT Neptune-guest/licenses/Apache-2.0 Neptune-guest/LICENSE-neptune-protocol \
-              Neptune-guest-MinGW-w64/COPYING.MinGW-w64-runtime.txt Neptune-guest-MinGW-w64/COPYING.MinGW-w64.txt \
-              Neptune-guest-MinGW-w64/COPYING Neptune-guest-LLVM/LICENSE.TXT THIRD-PARTY-NOTICES.txt; do
-    [[ -s "$SRC/Contents/Resources/licenses/$notice" ]] || die "missing Neptune license $notice in $SRC (rebuild the app)"
+# GPTK is opt-in (STEAMAC_GPTK=1, see build.sh): an app has both Intel pieces or neither, and
+# the notices of what it has. The guest payload is in the layer when work/out/neptune-payload is
+# (its receipt, checked below, binds that).
+notices=(THIRD-PARTY-NOTICES.txt)
+if [[ -e "$SRC/Contents/Resources/virgl_render_server" || -e "$SRC/Contents/Frameworks/libd3dmetal-native.dylib" ]]; then
+    [[ -s "$SRC/Contents/Resources/virgl_render_server" && -x "$SRC/Contents/Resources/virgl_render_server" \
+       && $(lipo -archs "$SRC/Contents/Resources/virgl_render_server") == x86_64 ]] \
+        || die "missing or invalid Neptune render worker in $SRC (rebuild the app)"
+    [[ -s "$SRC/Contents/Frameworks/libd3dmetal-native.dylib" \
+       && $(lipo -archs "$SRC/Contents/Frameworks/libd3dmetal-native.dylib") == x86_64 ]] \
+        || die "missing or invalid D3DMetal adapter in $SRC (rebuild the app)"
+    echo "GPTK build: the app carries the Neptune worker and the D3DMetal adapter"
+    notices+=(virglrenderer-Neptune/COPYING virglrenderer-Neptune/LICENSE-neptune-protocol
+              virglrenderer-Neptune-directx-native/LICENSE d3dmetal-native/LICENSE
+              d3dmetal-native-directx-native/LICENSE)
+fi
+if [[ -e "$OUT/neptune-payload" ]]; then
+    notices+=(Neptune-guest/docs/license.rst Neptune-guest/licenses/MIT Neptune-guest/licenses/Apache-2.0
+              Neptune-guest/LICENSE-neptune-protocol Neptune-guest-MinGW-w64/COPYING.MinGW-w64-runtime.txt
+              Neptune-guest-MinGW-w64/COPYING.MinGW-w64.txt Neptune-guest-MinGW-w64/COPYING
+              Neptune-guest-LLVM/LICENSE.TXT)
+fi
+for notice in "${notices[@]}"; do
+    [[ -s "$SRC/Contents/Resources/licenses/$notice" ]] || die "missing license $notice in $SRC (rebuild the app)"
 done
 python3 "$ROOT/scripts/guest-artifacts.py" check-bundle "$SRC/Contents/Resources"
 # Releases ship every UI string in every language (build.sh only warns).

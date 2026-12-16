@@ -92,8 +92,8 @@ Homebrew, rustup and OrbStack (or Docker with arm64 and privileged containers). 
 
 ```sh
 ./build.sh          # everything: host stack, guest kernel, Mesa, disk image
-./build.sh host     # macOS: Vulkan drivers, libepoxy, virglrenderer, D3DMetal adapter, libkrun, launcher
-./build.sh guest    # guest: kernel, rootfs, Mesa, Neptune, initramfs, layer, disk
+./build.sh host     # macOS: Vulkan drivers, libepoxy, virglrenderer, libkrun, shader store, launcher
+./build.sh guest    # guest: kernel, rootfs, Mesa, initramfs, layer, disk
 ./build.sh dxmt     # DXMT host executor and guest payload (needs Rosetta and linux/amd64 Docker)
 ./run.sh            # SteamOS in a window; extra arguments go to work/out/steamac-vm
 ```
@@ -101,8 +101,9 @@ Homebrew, rustup and OrbStack (or Docker with arm64 and privileged containers). 
 Everything is built into `work/`, which git ignores. Each step is idempotent and can be re-run on its
 own. Details, including how to rebuild single guest artifacts, are in
 [Building from source](manual/building.md).
-The standard build includes the open-source GPTK integration. Apple's `D3DMetal.framework` and
-Rosetta are only needed to [run games with GPTK](manual/settings.md#gptk), not to build the app.
+The standard build leaves out the GPTK integration (see [Building](manual/building.md#d3dmetal-gptk));
+`STEAMAC_GPTK=1` builds it. Apple's `D3DMetal.framework` and Rosetta are only needed to
+[run games with GPTK](manual/settings.md#gptk), not to build the app.
 
 ### Working on the launcher
 

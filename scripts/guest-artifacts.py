@@ -133,9 +133,20 @@ def input_digest(kind):
         for override in ("LLVM_MINGW", "STEAMAC_AARCH64_SYSROOT"):
             add_record(digest, override, os.environ.get(override, ""))
     if kind == "layer":
-        for prerequisite in ("mesa", "neptune"):
-            check(prerequisite)
-            add_record(digest, f"{prerequisite}-receipt", file_digest(stamp_path(prerequisite)))
+        check("mesa")
+        add_record(digest, "mesa-receipt", file_digest(stamp_path("mesa")))
+        # GPTK's guest payload is opt-in (STEAMAC_GPTK=1 builds it; 30-layer.sh adds it when
+        # work/out/neptune-payload exists). When present it must be a verified Neptune build:
+        # bind its receipt and its complete bytes; otherwise bind its absence.
+        payload = OUT / "neptune-payload"
+        if payload.is_symlink():
+            fail(kind, f"{payload} is a symlink")
+        if payload.exists():
+            check("neptune")
+            add_record(digest, "neptune-receipt", file_digest(stamp_path("neptune")))
+            hash_tree(digest, payload, "work/out/neptune-payload")
+        else:
+            add_record(digest, "work/out/neptune-payload", "ABSENT")
         # These optional build outputs are ignored by Git, so ls-files cannot
         # include them. Bind both their absence and their complete working-tree bytes.
         for optional in ("dxmt", "fossilize"):

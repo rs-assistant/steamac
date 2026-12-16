@@ -980,18 +980,34 @@
         }
       }
     },
-    "This build is missing the GPTK renderer." : {
+    "This build does not include GPTK." : {
       "localizations" : {
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "В этой сборке нет рендерера GPTK."
+            "value" : "Эта сборка не включает GPTK."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "此版本缺少 GPTK 渲染器。"
+            "value" : "此版本不包含 GPTK。"
+          }
+        }
+      }
+    },
+    "It is left out because games in the VM could make D3DMetal use their values as memory addresses on your Mac. A build made with STEAMAC_GPTK=1 includes it." : {
+      "localizations" : {
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Он исключён, потому что игры в ВМ могли бы заставить D3DMetal использовать их значения как адреса памяти на вашем Mac. Сборка с STEAMAC_GPTK=1 его включает."
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "未包含它，是因为虚拟机中的游戏可能让 D3DMetal 把游戏提供的值当作你 Mac 上的内存地址使用。使用 STEAMAC_GPTK=1 构建的版本会包含它。"
           }
         }
       }

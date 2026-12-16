@@ -5,15 +5,16 @@
 #                                       (when built: host/kosmickrisp, macOS 26+), libwmtr_host
 #                                       (when built: host/dxmt), libsteamac_shader_store (the
 #                                       shader store, host/shader-store; dlopened by the launcher),
-#                                       the Intel libd3dmetal-native adapter for Neptune,
+#                                       the Intel libd3dmetal-native adapter for Neptune (GPTK
+#                                       builds only, see below),
 #                                       + their non-system dependencies (libepoxy), install names
 #                                       @rpath/<name>
 #   Contents/Frameworks/Sparkle.framework  in-app updates (SparkleUpdates), build.sh's copy of
 #                                       SwiftPM's; without the XPC services (sandboxed apps only)
 #                                       and headers
 #   Contents/Resources/                 gvproxy, Image, initramfs.cpio.gz, steamac-layer.img,
-#                                       Intel virgl_render_server (Neptune; loads a user-supplied
-#                                       Apple D3DMetal framework at runtime),
+#                                       Intel virgl_render_server (Neptune, GPTK builds only; loads
+#                                       a user-supplied Apple D3DMetal framework at runtime),
 #                                       desync + steamdeck-images.pem (Valve RAUC CA) for
 #                                       "Create New Disk…", generated licenses/ notices,
 #                                       Assets.car + AppIcon.icns (app icon, see below),
@@ -21,6 +22,11 @@
 # The SteamOS disk is not bundled (Settings > Advanced "Disk image" / "Create New Disk…"). Ad-hoc
 # signed with the hypervisor + disable-library-validation entitlements. Built in a temp dir,
 # then moved in place.
+#
+# GPTK is opt-in: the Intel worker and adapter are bundled only with STEAMAC_GPTK=1 (then both
+# are required), never because an earlier opt-in build left them in work/out. Without them the
+# launcher cannot turn GPTK on (GPTK.swift). The app is assembled from scratch in a temp dir, so
+# an earlier GPTK app's copies never carry over.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -34,6 +40,8 @@ STAGE="$OUT/.bundle.$$"
 TMP="$STAGE/$NAME.app"
 WORKER="$KRUN_PREFIX/libexec/virgl_render_server"
 ADAPTER="$KRUN_PREFIX/lib/libd3dmetal-native.dylib"
+GPTK=0
+[[ ${STEAMAC_GPTK:-} == 1 ]] && GPTK=1
 
 die() { echo "bundle.sh: $*" >&2; exit 1; }
 
@@ -42,8 +50,21 @@ python3 "$ROOT/scripts/guest-artifacts.py" check-release
 for f in Image initramfs.cpio.gz steamac-layer.img host/bin/gvproxy host/bin/desync Frameworks/Sparkle.framework/Sparkle; do
     [[ -f "$OUT/$f" ]] || die "missing $OUT/$f"
 done
-[[ -f "$WORKER" && -x "$WORKER" ]] || die "missing render worker: $WORKER (run host/virglrenderer/build.sh --neptune)"
-[[ -f "$ADAPTER" ]] || die "missing D3DMetal adapter: $ADAPTER (run host/virglrenderer/build-neptune-d3dmetal.sh)"
+if ((GPTK)); then
+    [[ -f "$WORKER" && -x "$WORKER" ]] || die "missing render worker: $WORKER (run host/virglrenderer/build.sh --neptune)"
+    [[ -f "$ADAPTER" ]] || die "missing D3DMetal adapter: $ADAPTER (run host/virglrenderer/build-neptune-d3dmetal.sh)"
+    # check-release bound the layer to work/out/neptune-payload's presence and bytes.
+    [[ -e "$OUT/neptune-payload" ]] \
+        || die "STEAMAC_GPTK=1 but the layer has no Neptune payload (run STEAMAC_GPTK=1 ./build.sh guest-artifacts)"
+    echo "bundle.sh: STEAMAC_GPTK=1: bundling the GPTK worker and adapter"
+else
+    if [[ -e "$WORKER" || -e "$ADAPTER" ]]; then
+        echo "bundle.sh: GPTK not bundled (STEAMAC_GPTK unset); ignoring an earlier opt-in build's worker/adapter in $KRUN_PREFIX" >&2
+    fi
+    if [[ -e "$OUT/neptune-payload" ]]; then
+        echo "bundle.sh: warning: the layer carries the Neptune payload of an earlier opt-in build; it stays unused (./build.sh guest-artifacts drops it)" >&2
+    fi
+fi
 
 rm -rf "$STAGE"
 trap 'rm -rf "$STAGE"' EXIT
@@ -111,11 +132,15 @@ done
 # GPTK. Keep their load commands as built; don't follow dependencies into the app.
 worker="$TMP/Contents/Resources/virgl_render_server"
 adapter="$FW/libd3dmetal-native.dylib"
-install -m 755 "$WORKER" "$worker"
-install -m 755 "$ADAPTER" "$adapter"
-[[ $(otool -D "$adapter" | sed -n '2p') == @rpath/libd3dmetal-native.dylib ]] \
-    || die "unexpected install name for $ADAPTER"
-for f in "$worker" "$adapter"; do
+gptk_files=()
+if ((GPTK)); then
+    install -m 755 "$WORKER" "$worker"
+    install -m 755 "$ADAPTER" "$adapter"
+    [[ $(otool -D "$adapter" | sed -n '2p') == @rpath/libd3dmetal-native.dylib ]] \
+        || die "unexpected install name for $ADAPTER"
+    gptk_files=("$worker" "$adapter")
+fi
+for f in ${gptk_files[@]+"${gptk_files[@]}"}; do
     [[ $(lipo -archs "$f") == x86_64 ]] || die "$(basename "$f"): expected an x86_64 Mach-O"
     kind=$(otool -hv "$f" | awk 'NR == 4 {print $5}')
     if [[ "$f" == "$worker" ]]; then
@@ -223,9 +248,14 @@ python3 "$ROOT/scripts/guest-artifacts.py" check-bundle "$TMP/Contents/Resources
 "$HERE/licenses.sh" "$TMP/Contents/Resources"
 [[ -s "$TMP/Contents/Resources/licenses/THIRD-PARTY-NOTICES.txt" ]] || { echo 'bundle.sh: missing notices index' >&2; exit 1; }
 
+# A default build must not carry GPTK's pieces (the launcher keys GPTK on their presence).
+if ((!GPTK)); then
+    [[ ! -e "$worker" && ! -e "$adapter" ]] || die "GPTK worker/adapter in an app built without STEAMAC_GPTK=1"
+fi
+
 # Sign inside-out: libraries, helper executables, Sparkle's helpers and framework, then the bundle
 # (executable + sealed resources). The worker has no extra entitlements.
-for f in "$FW"/*.dylib "$worker" "$TMP/Contents/Resources/gvproxy" "$TMP/Contents/Resources/desync" \
+for f in "$FW"/*.dylib ${gptk_files[@]+"${gptk_files[@]}"} "$TMP/Contents/Resources/gvproxy" "$TMP/Contents/Resources/desync" \
          "$FW/Sparkle.framework/Versions/B/Autoupdate" "$FW/Sparkle.framework/Versions/B/Updater.app" "$FW/Sparkle.framework"; do
     codesign --force --sign - --timestamp=none "$f"
 done

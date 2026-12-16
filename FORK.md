@@ -83,6 +83,11 @@ scripts/build-image.sh initramfs layer
 - 不需要 `scripts/build-image.sh disk`：磁碟由 app 第一次啟動時建立。
 - 不要執行 `./build.sh dxmt`：DXMT/wmtr 是實驗功能，啟用後 guest 程式可以在 Mac 上以你的權限執行程式碼
   （README 的 Security 段落），而且 build 時會下載第三方預建的 Wine。
+- GPTK（Apple D3DMetal）預設不 build 也不放進 app：開啟後，guest 送來的 D3D12 描述元 handle 會被
+  D3DMetal 當成 Mac 端的記憶體位址直接使用，而處理它的 Intel worker 沒有沙箱。預設 build 的
+  Settings → Advanced 會顯示 GPTK 區塊停用並說明原因。確定要用時，改跑
+  `STEAMAC_GPTK=1 ./build.sh guest-artifacts` 再 `STEAMAC_GPTK=1 ./build.sh host` 取代上面的步驟
+  （需要 Docker 與 Rosetta；見 [manual/building.md](manual/building.md#d3dmetal-gptk)）。
 - macOS 26 以上會多 build KosmicKrisp，時間較長。
 - 產出：`work/out/FX Steam Launcher.app`。
 
@@ -163,6 +168,8 @@ SteamOS 磁碟不需要重建。
 ## 9. 這個 fork 改了什麼
 
 - **預設值**：crash report、SSH 預設關閉；guest 的 `fx.progress` / `fx.clipboard` port 只給 session 使用者。
+- **GPTK 改為選擇性 build**：預設不 build Neptune worker、D3DMetal adapter 與 guest 端 Neptune payload，
+  app 與 layer 都不含；`STEAMAC_GPTK=1` 才會 build 並打包（原因見第 3 節）。
 - **供應鏈**：gvproxy、desync 由鎖定版本的原始碼 build，不下載預建 binary；快取的 rootfs 使用前重新驗證雜湊。
 - **Host 處理 guest 輸入**：尺寸、長度、數量都有上限（focus 尺寸、log、PNG、遊戲名稱、HID report、GPT）；
   run dir 不沿用既有目錄；libkrun 追加 patch 0028–0033（重複映射、2D 資源尺寸、console port id、
@@ -171,7 +178,7 @@ SteamOS 磁碟不需要重建。
 - **CI**（`.github/workflows/`）：macOS 上 build host 全套並跑 selftest；arm64 Linux 上 build kernel
   （QEMU 開機測試）、initramfs、agent。`app-build.yml` 跑完整流程：Mesa（aarch64、x86）、rootfs、
   Mesa verify、layer，最後在 macOS 上組出 `.app` 並檢查簽章與 receipt（產物保留 7 天）。CI 的 `.app`
-  不含 KosmicKrisp（runner 的 GPU 過不了它的 probe）。GitHub 的 runner 無法開 VM，開機與遊戲只能在實體
+  不含 KosmicKrisp（runner 的 GPU 過不了它的 probe），也不含 GPTK。GitHub 的 runner 無法開 VM，開機與遊戲只能在實體
   Mac 上驗證。
 
 逐項內容見 `git log upstream/main..HEAD`（upstream = fxgl/steamac）。

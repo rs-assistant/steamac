@@ -636,7 +636,7 @@ final class LauncherSettings: ObservableObject {
         case .vulkanDriver: guard let v = VulkanDriver(rawValue: text) else { return false }; vulkanDriver = v
         case .wmtr: guard let b else { return false }; wmtr = b
         case .wmtrLibrary: wmtrLibrary = text == "default" ? "" : text
-        case .gptk: guard let b else { return false }; gptk = b
+        case .gptk: guard let b, !b || GPTK.isIncluded else { return false }; gptk = b  // on only in a build with GPTK
         case .gptkFramework: gptkFramework = text
         }
         return true
