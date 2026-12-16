@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: steamac <steamac@local>
+Date: Wed, 16 Dec 2026 00:00:00 +0000
+Subject: [PATCH] vkr: create every pipeline cache empty
+
+vkCreatePipelineCache's initial data is guest bytes, and vkr handed them
+to the driver, which parses them as its own trusted serialization:
+
+- MoltenVK reads them with cereal, which resizes each std::string and
+  std::vector to a 64-bit length read from the data before reading its
+  bytes, and MVKCompressor::decompress() resizes (zero-fills) the MSL to
+  an uncompressed size read from the data.  A blob of a few hundred bytes
+  with the right pipelineCacheUUID makes the VM process allocate and
+  touch tens of GiB per entry, or abort: resize(2^64-1) throws
+  std::length_error, and readData() only catches cereal::Exception.
+- The data holds MSL source (MoltenVK, KosmicKrisp) and serialized NIR
+  (KosmicKrisp's precompiled shaders) that the driver uses instead of
+  translating the guest's SPIR-V.
+
+Bounding sizes inside each driver would mean auditing every serializer it
+has, cereal included.  Pass no initial data at all: every pipeline cache
+starts empty and fills from the pipelines created with it, so
+vkGetPipelineCacheData and vkMergePipelineCaches keep working.  The cost
+is the guest's warm starts from its own cache files, which already miss
+after every host update (MoltenVK 0018 puts the patch series in
+pipelineCacheUUID), and which KosmicKrisp's host disk cache covers.
+
+This replaces 0006's retry without initial data when the driver rejected
+it: with no initial data there is nothing to reject.  Logged once per
+process ("ignoring N bytes of guest initial data").
+
+Test: test/guest_failures.c pipe-cache reloads the read-back cache data
+as is and with its entries overwritten by 0xff bytes.
+---
+ src/venus/vkr_pipeline.c | 53 ++++++++++++++++++++++++++++------------
+ 1 file changed, 36 insertions(+), 17 deletions(-)
+
+diff --git a/src/venus/vkr_pipeline.c b/src/venus/vkr_pipeline.c
+index 61af1e1a..d240e29d 100644
+--- a/src/venus/vkr_pipeline.c
++++ b/src/venus/vkr_pipeline.c
+@@ -79,25 +79,44 @@ vkr_dispatch_vkCreatePipelineCache(struct vn_dispatch_context *dispatch,
+       return;
+    }
+ 
+-   /* Venus creates pipeline caches asynchronously, so a failure here kills the
+-    * context at the next use of the cache.  Initial data is only a hint, and
+-    * the driver may reject it (MoltenVK fails the cache when cached MSL does
+-    * not compile): create the cache empty instead.
++   /* Initial data is guest bytes that the driver parses as its own trusted
++    * serialization.  MoltenVK's reader (cereal) resizes strings and vectors to
++    * 64-bit lengths read from the data, and MVKCompressor zero-fills an
++    * uncompressed size read from it, before anything is checked against the
++    * data's length: a few hundred bytes with the right pipelineCacheUUID make
++    * the VM process allocate and touch any amount of memory, or abort on the
++    * std::length_error or std::bad_alloc, which MoltenVK does not catch.  The
++    * data also carries MSL source (MoltenVK) or MSL and serialized NIR
++    * (KosmicKrisp) that the driver compiles instead of translating the guest's
++    * SPIR-V, and Mesa's NIR deserializer is not written for untrusted input.
++    *
++    * Never pass it: every pipeline cache starts empty and fills from the
++    * pipelines created with it, so vkGetPipelineCacheData still works.  The
++    * guest only loses warm starts from its own cache files, which already miss
++    * after every host update (MoltenVK 0018 puts the patch series in
++    * pipelineCacheUUID); KosmicKrisp keeps translated shaders in its own disk
++    * cache on the host.  An empty cache also cannot fail on its data, which is
++    * what kept the context alive when the driver rejected it.
+     */
+-   if (vkr_pipeline_cache_create_driver_handle(ctx, args, obj) != VK_SUCCESS &&
+-       args->pCreateInfo->initialDataSize) {
+-      vkr_log("pipeline cache %" PRIu64 ": initial data (%zu bytes) rejected by the "
+-              "driver (VkResult %d), creating it empty",
+-              obj->base.id, args->pCreateInfo->initialDataSize, args->ret);
+-
+-      VkPipelineCacheCreateInfo empty_info = *args->pCreateInfo;
+-      empty_info.initialDataSize = 0;
+-      empty_info.pInitialData = NULL;
+-      /* args->device is the driver handle now */
+-      args->ret = dev->proc_table.CreatePipelineCache(args->device, &empty_info, NULL,
+-                                                      &obj->base.handle.pipeline_cache);
++   const VkPipelineCacheCreateInfo *guest_info = args->pCreateInfo;
++   VkPipelineCacheCreateInfo local_info;
++   if (guest_info && guest_info->initialDataSize) {
++      static atomic_bool logged;
++      if (!atomic_exchange_explicit(&logged, true, memory_order_relaxed))
++         vkr_log("pipeline cache %" PRIu64 ": ignoring %zu bytes of guest initial "
++                 "data, creating it empty (logged once) [context %u (%s)]",
++                 obj->base.id, guest_info->initialDataSize, ctx->ctx_id,
++                 ctx->debug_name);
++
++      local_info = *guest_info;
++      local_info.initialDataSize = 0;
++      local_info.pInitialData = NULL;
++      args->pCreateInfo = &local_info;
+    }
+-   if (args->ret != VK_SUCCESS) {
++
++   VkResult ret = vkr_pipeline_cache_create_driver_handle(ctx, args, obj);
++   args->pCreateInfo = guest_info; /* no pointer into this frame after it returns */
++   if (ret != VK_SUCCESS) {
+       free(obj);
+       return;
+    }

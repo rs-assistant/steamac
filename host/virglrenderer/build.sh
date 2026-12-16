@@ -58,6 +58,14 @@
 # host-only ring harness); reply-resource.py and context-diagnostics.py still pass.
 # Patch 0025 distinguishes returned failures from asynchronous pipeline placeholders
 # using the wire reply flag, and identifies failed pipelines and image views (STEAMAC-G).
+# Patch 0027 creates every VkPipelineCache empty: the guest's initial data is never passed to
+# the driver (replaces 0006's retry-empty-on-rejection). MoltenVK's cereal reader and
+# MVKCompressor size allocations from lengths in that data before checking them (a few
+# hundred guest bytes could make the VM process zero-fill tens of GiB, or abort on
+# std::length_error), and the data carries MSL/NIR the drivers would use instead of
+# translating the guest's SPIR-V. Guests lose warm starts from their own cache files only
+# (already invalidated by every host update; KosmicKrisp has its own host disk cache).
+# test/guest_failures.c pipe-cache reloads the read-back data, intact and overwritten.
 #
 # Installation never rewrites a file in place (a running VM may have the dylib mapped): meson
 # installs into a staging DESTDIR and every file is moved into work/out/host (new inode).

@@ -37,6 +37,12 @@ Switching changes the Venus driver identity (pipeline cache UUID), so Steam and 
 shader caches. A pipeline the host driver cannot build is a placeholder in virglrenderer: its draws
 and dispatches are dropped, the driver never sees `VK_NULL_HANDLE`.
 
+virglrenderer passes no pipeline cache data from the guest to the host driver: every
+`vkCreatePipelineCache` starts empty. The driver would parse that data as its own and compile the
+shader code in it on the Mac, outside the VM (a few hundred crafted bytes could make MoltenVK
+allocate tens of GiB). Games still save their caches, but their pipelines are translated again at
+the next start; Metal's own shader cache and, on KosmicKrisp, its disk cache still apply.
+
 The host drivers refuse the Vulkan inputs that would otherwise trip a Metal assertion that ends the
 whole VM, and log the Vulkan arguments. KosmicKrisp: an image view with an empty or out-of-range layer
 range, or between color formats of different block sizes, fails with `VK_ERROR_FORMAT_NOT_SUPPORTED`
