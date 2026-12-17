@@ -18,6 +18,31 @@ enum ProvisionSelfTest {
         check(memoryFailures.isEmpty, "host memory-region diagnostics: \(memoryFailures)")
         let gameModeFailures = GameModeDiagnostics.selfCheck()
         check(gameModeFailures.isEmpty, "Game Mode eligibility diagnostics (STEAMAC-9V): \(gameModeFailures)")
+        let instrumentationFailures = MetalInstrumentation.selfCheck()
+        check(instrumentationFailures.isEmpty, "loaded Metal instrumentation diagnostics: \(instrumentationFailures)")
+        for (name, host) in [
+            ("hypervisor flag", VM.HostEnvironment(vmmPresent: 1, hypervisorSupported: 0, model: "Mac16,12", gpu: "Apple M4")),
+            ("VirtualMac model", VM.HostEnvironment(vmmPresent: nil, hypervisorSupported: nil, model: "VirtualMac2,1", gpu: nil)),
+            ("paravirtual GPU", VM.HostEnvironment(vmmPresent: 0, hypervisorSupported: 0, model: nil, gpu: "Apple Paravirtual device")),
+            ("VM with advertised hypervisor support", VM.HostEnvironment(vmmPresent: 1, hypervisorSupported: 1, model: nil, gpu: nil)),
+        ] {
+            check(host.isVirtualMachine && host.rejection != nil,
+                  "nested virtualization rejected before disk creation/libkrun: \(name) (STEAMAC-15)")
+        }
+        let physicalHost = VM.HostEnvironment(vmmPresent: 0, hypervisorSupported: 1, model: "MacBookPro18,2", gpu: "Apple M1 Max")
+        let unknownHost = VM.HostEnvironment(vmmPresent: nil, hypervisorSupported: nil, model: nil, gpu: nil)
+        let unsupportedHost = VM.HostEnvironment(vmmPresent: 0, hypervisorSupported: 0, model: "Mac16,12", gpu: nil)
+        check(!physicalHost.isVirtualMachine && physicalHost.rejection == nil && unknownHost.rejection == nil,
+              "physical Mac and missing sysctls are not mistaken for a VM")
+        check(!unsupportedHost.isVirtualMachine && unsupportedHost.rejection != nil,
+              "unavailable Hypervisor API has a separate explanation")
+        check(physicalHost.diagnostic.contains("kern.hv_vmm_present=0")
+              && physicalHost.diagnostic.contains("kern.hv_support=1")
+              && physicalHost.diagnostic.contains("hw.model=MacBookPro18,2")
+              && physicalHost.diagnostic.contains("GPU=Apple M1 Max")
+              && !CrashReporting.unexpectedExit(status: CrashReporting.startupRejectedStatus, runDir: NSTemporaryDirectory()),
+              "virtualization evidence is logged and startup refusal never becomes an unexpected-exit report")
+        log("selftest-provision: current virtualization host: \(VM.HostEnvironment.current.diagnostic)")
         attempt("incomplete app installation (STEAMAC-8K)") {
             let fm = FileManager.default
             let bundle = fm.temporaryDirectory.appendingPathComponent("steamac-incomplete-\(UUID().uuidString).app")
@@ -133,10 +158,50 @@ enum ProvisionSelfTest {
                       "disk permission refusal has recovery guidance: errno \(code), locking \(locking) (STEAMAC-15)")
             }
         }
+        for locking in [false, true] {
+            let error = DiskLock.failure(path: "/Volumes/Storage/steamos.img", code: EIO, locking: locking)
+            check(error is DiskLock.Unavailable && "\(error)".contains("First Aid") && "\(error)".contains("Do not delete")
+                  && !error.localizedDescription.isEmpty,
+                  "disk I/O error is an explained startup refusal: locking \(locking) (STEAMAC-15)")
+        }
         check(DiskLock.failure(path: "disk", code: EWOULDBLOCK, locking: true) is DiskLock.InUse
-              && DiskLock.failure(path: "disk", code: EIO, locking: true) is OptionError
+              && DiskLock.failure(path: "disk", code: ENOMEM, locking: true) is OptionError
               && !CrashReporting.unexpectedExit(status: CrashReporting.startupRejectedStatus, runDir: NSTemporaryDirectory()),
-              "only expected disk refusals are log-only; I/O errors remain errors")
+              "only expected disk refusals are log-only; other errors remain errors")
+        attempt("vfkit socket connected before the VM starts (STEAMAC-82)") {
+            let dir = NSTemporaryDirectory() + "steamac-net-\(getpid())"
+            try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(atPath: dir) }
+            let peer = dir + "/net.sock"
+            // gvproxy's end: a bound datagram socket that receives the handshake.
+            let server = socket(AF_UNIX, SOCK_DGRAM, 0)
+            defer { close(server) }
+            var address = sockaddr_un()
+            address.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: Array(peer.utf8)) }
+            let bound = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(server, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+            }
+            guard bound == 0 else { throw OptionError("bind fixture: \(String(cString: strerror(errno)))") }
+            let fd = try Gvproxy.connect(peer: peer, local: dir + "/vm.sock")
+            defer { close(fd) }
+            var magic = [UInt8](repeating: 0, count: 8)
+            let n = recv(server, &magic, magic.count, MSG_DONTWAIT)
+            var size: Int32 = 0, length = socklen_t(MemoryLayout<Int32>.size)
+            getsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, &length)
+            check(n == 4 && Array(magic.prefix(4)) == Array("VFKT".utf8) && size == Gvproxy.socketSendBuffer,
+                  "the VM end sends the vfkit handshake with libkrun's frame size before libkrun gets it")
+            unlink(peer)
+            do {
+                close(try Gvproxy.connect(peer: peer, local: dir + "/vm2.sock"))
+                check(false, "connecting to a removed gvproxy socket must fail")
+            } catch {
+                check(error is OptionError && "\(error)".contains("connect to gvproxy") && "\(error)".contains("gvproxy log"),
+                      "gvproxy gone before the VM starts is a startup error with its log, not a libkrun panic")
+            }
+            check(!(Gvproxy.NoSpace(path: "/tmp/x").description.isEmpty) && "\(Gvproxy.NoSpace(path: "/tmp/x"))".contains("Free some space"),
+                  "no space for the network socket has guidance")
+        }
         attempt("real disk permission refusal") {
             let path = NSTemporaryDirectory() + "steamac-permission-\(getpid())"
             FileManager.default.createFile(atPath: path, contents: Data([0]))
@@ -295,6 +360,66 @@ enum ProvisionSelfTest {
         }
         check(CrashReporting.diskCreationReport(NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotParseResponse)) != nil,
               "unexpected URLSession protocol failure remains reportable")
+        attempt("downloaded atomupd metadata (STEAMAC-AQ)") {
+            let url = URL(string: DiskCreator.metaURL + "stable.json")!
+            for (name, status, type, body) in [
+                ("network sign-in HTML", 200, "text/html", "<!DOCTYPE html>\n<title>Sign in to Wi-Fi</title>"),
+                ("empty response", 200, "application/json", ""),
+                ("truncated JSON", 200, "application/json", "{\"minor\":{\"candidates\":["),
+                ("proxy text", 200, "text/plain", "upstream connection failed"),
+                ("HTTP proxy rejection", 407, "text/html", "<h1>Proxy Authentication Required</h1>"),
+                ("HTTP service outage", 503, "application/json", "{\"error\":\"unavailable\"}"),
+            ] {
+                let data = Data(body.utf8)
+                let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                               headerFields: ["Content-Type": type])!
+                if status == 200 && !body.hasPrefix("{") {
+                    do {
+                        _ = try JSONSerialization.jsonObject(with: data)
+                        check(false, "old metadata parser rejects \(name)")
+                    } catch {
+                        let e = error as NSError
+                        check(e.domain == NSCocoaErrorDomain && e.code == 3840,
+                              "reproduced old raw Foundation JSON error for \(name)")
+                    }
+                }
+                do {
+                    _ = try DiskCreator.candidate(data: data, response: response, url: url)
+                    check(false, "\(name) must not become a SteamOS candidate")
+                } catch {
+                    check(error is DiskCreator.MetadataResponseFailure && NetworkFailure.isExpected(error)
+                          && CrashReporting.diskCreationReport(error) == nil,
+                          "\(name) is an expected log-only download condition")
+                    let detail = "\(error)"
+                    check(detail.contains("HTTP \(status)") && detail.contains(type)
+                          && detail.contains("body \(data.count) bytes") && detail.contains("first bytes")
+                          && detail.contains(String(reflecting: String(decoding: data.prefix(160), as: UTF8.self))),
+                          "\(name) retains HTTP status, content type and escaped first bytes")
+                    check(NetworkFailure.message(error, server: .valve).contains("Check your internet connection")
+                          && !NetworkFailure.localizedMessage(error, server: .valve).isEmpty,
+                          "\(name) explains recovery instead of exposing JSON error 3840")
+                }
+            }
+            let metadata = Data(#"{"minor":{"candidates":[{"image":{"buildid":"20261022.6150929","version":"0.4.5","arch":"aarch64"},"update_path":"vr/old.raucb","chunks_store_path":"vr/chunks.castr"}]},"major":{"candidates":[{"image":{"buildid":"20261101.1","version":"0.5","arch":"aarch64"},"update_path":"vr/new.raucb","chunks_store_path":"vr/chunks.castr"}]}}"#.utf8)
+            for type in ["application/json", "application/octet-stream"] {
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                               headerFields: ["Content-Type": type])!
+                let candidate = try DiskCreator.candidate(data: metadata, response: response, url: url)
+                check(candidate.buildID == "20261101.1" && candidate.updatePath == "vr/new.raucb",
+                      "valid metadata selects newest candidate even when content type is \(type)")
+            }
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            for body in ["[]", "{}"] {
+                do {
+                    _ = try DiskCreator.candidate(data: Data(body.utf8), response: response, url: url)
+                    check(false, "incompatible metadata schema \(body) rejected")
+                } catch {
+                    check(error is OptionError && !NetworkFailure.isExpected(error)
+                          && CrashReporting.diskCreationReport(error) != nil,
+                          "valid JSON with incompatible schema remains reportable: \(body)")
+                }
+            }
+        }
         for type in ["apfs", "hfs", "exfat"] {
             attempt("supported \(type) filesystem") {
                 let dense = try DiskCreationFilesystem.preflight(directory: "/Volumes/Jeux#/StreamOS", type: type,
@@ -357,6 +482,28 @@ enum ProvisionSelfTest {
                       "removed cache/drive while extracting the index is explained and log-only")
             }
         }
+        attempt("destination folder gone before the disk write (STEAMAC-CR)") {
+            let fm = FileManager.default
+            let dir = NSTemporaryDirectory() + "steamac-removed-destination-\(UUID().uuidString)"
+            try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+            let rootfs = dir + "/steamos.img.rootfs-tmp"
+            do {
+                try DiskCreator.requireRootfs(rootfs, size: 4096)
+                check(false, "a missing rootfs must fail")
+            } catch {
+                check(!(error is DiskCreationFilesystem.Rejection) && CrashReporting.diskCreationReport(error) != nil,
+                      "missing rootfs in a folder that is still there stays reportable")
+            }
+            try fm.removeItem(atPath: dir)
+            do {
+                try DiskCreator.requireRootfs(rootfs, size: 4096)
+                check(false, "a rootfs in a removed folder must fail")
+            } catch {
+                check(error is DiskCreationFilesystem.Rejection && "\(error)".contains("destination folder is no longer available")
+                      && CrashReporting.diskCreationReport(error) == nil,
+                      "removed destination folder is explained and log-only: \(error)")
+            }
+        }
         check(DiskCreator.cacheRenameCollision(output: ["Error: failed to store in local cache: rename /cache/.tmp-cacnk.1 /cache/chunk.cacnk: file exists"])
               && !DiskCreator.cacheRenameCollision(output: ["Error: rename /rootfs /output: file exists"]),
               "only chunk-cache rename collisions trigger uncached serial recovery")
@@ -364,6 +511,9 @@ enum ProvisionSelfTest {
             check(CrashReporting.diskCreationReport(DiskCreationFilesystem.Rejection(reason)) == nil,
                   "expected location rejection is log-only: \(reason)")
         }
+        check(CrashReporting.diskCreationReport(DiskCreationFilesystem.notEnoughSpace(needed: 20_000_000_000,
+                  directory: NSTemporaryDirectory())) == nil,
+              "real free-space guidance is log-only (STEAMAC-B0, old 1.7.5)")
         check(CrashReporting.diskCreationReport(DiskCreator.Cancelled()) == nil, "cancelled disk creation is log-only")
         let publication = CrashReporting.diskCreationReport(OptionError("rename /Volumes/disk: Operation not supported"))
         let signature = CrashReporting.diskCreationReport(OptionError("bundle signature: certificate chain not trusted"))
@@ -551,12 +701,21 @@ enum ProvisionSelfTest {
                 }
             }
             if let desync = DiskCreator.desyncPath {
-                let store = dir + "/store", cache = dir + "/cache", index = dir + "/rootfs.caibx"
+                // desync parses index and store locations as URLs: a tab (STEAMAC-EC: a volume named
+                // "SEAGATE14TB<tab>"), '%' and '#' in the directory must not break creation.
+                let base = dir + "/vol\t%#x"
+                let store = base + "/store", cache = base + "/cache", index = base + "/bundles/1.2/rootfs.caibx"
                 try fm.createDirectory(atPath: store, withIntermediateDirectories: true)
                 try fm.createDirectory(atPath: cache, withIntermediateDirectories: true)
+                try fm.createDirectory(atPath: base + "/bundles/1.2", withIntermediateDirectories: true)
+                check(DiskCreator.desyncLocation(cache, relativeTo: base + "/bundles/1.2") == "../../cache"
+                      && DiskCreator.desyncLocation("https://example.com/x.castr/", relativeTo: base) == "https://example.com/x.castr/"
+                      && DiskCreator.desyncLocation(base + "/store/", relativeTo: base) == "store/",
+                      "desync locations relative to its working directory; URLs unchanged")
                 let make = Process(), output = Pipe()
                 make.executableURL = URL(fileURLWithPath: desync)
-                make.arguments = ["make", "--store", store, index, source]
+                make.currentDirectoryURL = URL(fileURLWithPath: base)
+                make.arguments = ["make", "--store", "store", "bundles/1.2/rootfs.caibx", source]
                 make.standardOutput = output; make.standardError = output
                 try make.run()
                 let diagnostic = output.fileHandleForReading.readDataToEndOfFile()
@@ -569,7 +728,7 @@ enum ProvisionSelfTest {
                     if name == "repaired", let chunk = (fm.enumerator(atPath: cache)?.allObjects as? [String])?.first(where: { $0.hasSuffix(".cacnk") }) {
                         try Data("broken cache chunk".utf8).write(to: URL(fileURLWithPath: cache + "/" + chunk))
                     }
-                    let extracted = dir + "/" + name
+                    let extracted = base + "/" + name
                     try creator.reconstruct(desync, index, extracted, stores: [store], cache: useCache ? cache : nil,
                                             dataBytes: info.bytes, concurrency: useCache ? 16 : 1)
                     check(try Data(contentsOf: URL(fileURLWithPath: extracted)) == data,

@@ -20,7 +20,7 @@ final class LauncherSettings: ObservableObject {
     /// Preference keys. `nextStart` keys are read once per boot (see Options.applySettings).
     enum Key: String, CaseIterable {
         // General
-        case showOverlay, showStallIndicator, openFullscreen, perfStats, sendCrashReports, muteInBackground, pauseInBackground,
+        case showOverlay, showStallIndicator, showShaderCompiles, openFullscreen, perfStats, sendCrashReports, muteInBackground, pauseInBackground,
              closeAction, checkForUpdates, followMacTime, followMacKeyboard, shareClipboard, shareConcealedClipboard, shareGameStats
         // Display
         case dpiSource, fixedDPI, fixedWidthMM, fixedHeightMM, refreshRate, followWindowSize, windowWidth, windowHeight,
@@ -35,14 +35,17 @@ final class LauncherSettings: ObservableObject {
         case streamingHost
         // Advanced
         case cpus, memMiB, sshEnabled, sshPort, network, lanRemotePlay, diskImage, sharedFolder, sharedMount, sharedLibrary,
-             sharedReadOnly, steamosBranch, steamClient, vulkanDriver, wmtr, wmtrLibrary
+             sharedReadOnly, steamosBranch, steamClient, vulkanDriver, wmtr, wmtrLibrary, gptk, gptkFramework
+        // Shaders
+        case shaderCacheGiB, asyncShaderCompile, shaderCompilesBackground
 
         var nextStart: Bool {
             switch self {
             case .openFullscreen, .dpiSource, .fixedDPI, .fixedWidthMM, .fixedHeightMM, .refreshRate,
                  .windowWidth, .windowHeight, .windowSizePreset, .retinaResolution, .metalHUD, .soundEnabled, .cpus, .memMiB, .sshEnabled,
                  .sshPort, .network, .lanRemotePlay,
-                 .diskImage, .sharedFolder, .sharedMount, .sharedLibrary, .sharedReadOnly, .steamClient, .followMacTime, .vulkanDriver, .wmtr, .wmtrLibrary:
+                 .diskImage, .sharedFolder, .sharedMount, .sharedLibrary, .sharedReadOnly, .steamClient, .followMacTime, .vulkanDriver, .wmtr, .wmtrLibrary,
+                 .gptk, .gptkFramework, .asyncShaderCompile:
                 return true
             default:
                 return false
@@ -209,7 +212,7 @@ final class LauncherSettings: ObservableObject {
         }
     }
 
-    /// Experimental: the wmtr virtio-gpu context type (libkrun patch 0018, capset 30), which runs
+    /// Experimental: the wmtr virtio-gpu context type (libkrun patch 0013, capset 30), which runs
     /// DXMT's winemetal calls on the Mac's Metal through a host executor library. libkrun offers it
     /// only with STEAMAC_WMTR=1 and a loadable STEAMAC_WMTR_LIB (set by VM.start); the library
     /// checks its own ABI version against libkrun's.
@@ -321,6 +324,7 @@ final class LauncherSettings: ObservableObject {
     // General
     @Published var showOverlay = true { didSet { save(.showOverlay, showOverlay) } }
     @Published var showStallIndicator = true { didSet { save(.showStallIndicator, showStallIndicator) } }
+    @Published var showShaderCompiles = true { didSet { save(.showShaderCompiles, showShaderCompiles) } }
     @Published var openFullscreen = false { didSet { save(.openFullscreen, openFullscreen) } }
     @Published var perfStats = false { didSet { save(.perfStats, perfStats) } }
     /// Crash reports and diagnostics through Sentry (CrashReporting); off until the user turns it on.
@@ -424,6 +428,16 @@ final class LauncherSettings: ObservableObject {
     /// ("" = the bundled libwmtr_host.dylib).
     @Published var wmtr = false { didSet { save(.wmtr, wmtr) } }
     @Published var wmtrLibrary = "" { didSet { save(.wmtrLibrary, wmtrLibrary) } }
+    @Published var gptk = false { didSet { save(.gptk, gptk) } }
+    @Published var gptkFramework = "" { didSet { save(.gptkFramework, gptkFramework) } }
+    /// The shader store's budget (ShaderStore, Settings > Shaders); applies now.
+    @Published var shaderCacheGiB = ShaderStore.defaultBudgetGiB { didSet { save(.shaderCacheGiB, shaderCacheGiB) } }
+    /// KosmicKrisp leaves a draw or dispatch out of its frame while its program compiles instead
+    /// of waiting for it (off: MESA_KK_ASYNC_DRAWS=0 in the VM process); next start.
+    @Published var asyncShaderCompile = true { didSet { save(.asyncShaderCompile, asyncShaderCompile) } }
+    /// The "Compiling shaders" card counts Steam's background pre-compilation and windows not on
+    /// screen too (off: only what the screen waits for, ShaderCompileMonitor); applies now.
+    @Published var shaderCompilesBackground = true { didSet { save(.shaderCompilesBackground, shaderCompilesBackground) } }
 
     init() {
         let domain = LauncherSettings.domain
@@ -463,6 +477,9 @@ final class LauncherSettings: ObservableObject {
         func string(_ k: Key, _ v: inout String) { if let s = d.string(forKey: k.rawValue) { v = s } }
         bool(.showOverlay, &showOverlay)
         bool(.showStallIndicator, &showStallIndicator)
+        bool(.showShaderCompiles, &showShaderCompiles)
+        bool(.asyncShaderCompile, &asyncShaderCompile)
+        bool(.shaderCompilesBackground, &shaderCompilesBackground)
         bool(.openFullscreen, &openFullscreen)
         bool(.perfStats, &perfStats)
         bool(.sendCrashReports, &sendCrashReports)
@@ -502,6 +519,7 @@ final class LauncherSettings: ObservableObject {
         bool(.additionalPads, &additionalPads)
         bool(.swapABXY, &swapABXY)
         int(.stickDeadzone, &stickDeadzone)
+        int(.shaderCacheGiB, &shaderCacheGiB)
         bool(.soundEnabled, &soundEnabled)
         string(.soundOutputUID, &soundOutputUID)
         if let v = d.object(forKey: Key.soundVolume.rawValue) as? Double { soundVolume = v }
@@ -529,6 +547,8 @@ final class LauncherSettings: ObservableObject {
         if let v = d.string(forKey: Key.vulkanDriver.rawValue).flatMap(VulkanDriver.init(rawValue:)) { vulkanDriver = v }
         bool(.wmtr, &wmtr)
         string(.wmtrLibrary, &wmtrLibrary)
+        bool(.gptk, &gptk)
+        string(.gptkFramework, &gptkFramework)
         reloadGames()
     }
 
@@ -553,6 +573,9 @@ final class LauncherSettings: ObservableObject {
         switch key {
         case .showOverlay: guard let b else { return false }; showOverlay = b
         case .showStallIndicator: guard let b else { return false }; showStallIndicator = b
+        case .showShaderCompiles: guard let b else { return false }; showShaderCompiles = b
+        case .asyncShaderCompile: guard let b else { return false }; asyncShaderCompile = b
+        case .shaderCompilesBackground: guard let b else { return false }; shaderCompilesBackground = b
         case .openFullscreen: guard let b else { return false }; openFullscreen = b
         case .perfStats: guard let b else { return false }; perfStats = b
         case .sendCrashReports: guard let b else { return false }; sendCrashReports = b
@@ -590,6 +613,7 @@ final class LauncherSettings: ObservableObject {
         case .additionalPads: guard let b else { return false }; additionalPads = b
         case .swapABXY: guard let b else { return false }; swapABXY = b
         case .stickDeadzone: guard let i else { return false }; stickDeadzone = i
+        case .shaderCacheGiB: guard let i, ShaderStore.budgetChoices.contains(i) else { return false }; shaderCacheGiB = i
         case .soundEnabled: guard let b else { return false }; soundEnabled = b
         case .soundOutputUID: soundOutputUID = text == "default" ? "" : text
         case .soundVolume: guard let d else { return false }; soundVolume = d
@@ -612,6 +636,8 @@ final class LauncherSettings: ObservableObject {
         case .vulkanDriver: guard let v = VulkanDriver(rawValue: text) else { return false }; vulkanDriver = v
         case .wmtr: guard let b else { return false }; wmtr = b
         case .wmtrLibrary: wmtrLibrary = text == "default" ? "" : text
+        case .gptk: guard let b, !b || GPTK.isIncluded else { return false }; gptk = b  // on only in a build with GPTK
+        case .gptkFramework: gptkFramework = text
         }
         return true
     }
@@ -625,6 +651,8 @@ final class LauncherSettings: ObservableObject {
         let fresh = LauncherSettings(blank: ())
         loading = true
         showOverlay = fresh.showOverlay; showStallIndicator = fresh.showStallIndicator
+        showShaderCompiles = fresh.showShaderCompiles; asyncShaderCompile = fresh.asyncShaderCompile
+        shaderCompilesBackground = fresh.shaderCompilesBackground
         openFullscreen = fresh.openFullscreen; perfStats = fresh.perfStats; sendCrashReports = fresh.sendCrashReports
         muteInBackground = fresh.muteInBackground; pauseInBackground = fresh.pauseInBackground
         shareClipboard = fresh.shareClipboard; shareConcealedClipboard = fresh.shareConcealedClipboard
@@ -640,6 +668,7 @@ final class LauncherSettings: ObservableObject {
         genericHIDPassthrough = fresh.genericHIDPassthrough
         controllerID = fresh.controllerID; additionalPads = fresh.additionalPads; swapABXY = fresh.swapABXY
         stickDeadzone = fresh.stickDeadzone; soundEnabled = fresh.soundEnabled; soundOutputUID = fresh.soundOutputUID
+        shaderCacheGiB = fresh.shaderCacheGiB
         soundVolume = fresh.soundVolume; soundMute = fresh.soundMute; soundLatency = fresh.soundLatency
         cpus = fresh.cpus; memMiB = fresh.memMiB; sshEnabled = fresh.sshEnabled; sshPort = fresh.sshPort; network = fresh.network
         lanRemotePlay = fresh.lanRemotePlay
@@ -647,6 +676,7 @@ final class LauncherSettings: ObservableObject {
         diskImage = fresh.diskImage; sharedFolder = fresh.sharedFolder; sharedMount = fresh.sharedMount
         sharedLibrary = fresh.sharedLibrary; sharedReadOnly = fresh.sharedReadOnly; steamosBranch = fresh.steamosBranch; steamClient = fresh.steamClient
         vulkanDriver = fresh.vulkanDriver; wmtr = fresh.wmtr; wmtrLibrary = fresh.wmtrLibrary
+        gptk = fresh.gptk; gptkFramework = fresh.gptkFramework
         loading = false
         pinChangedDefaults()
         reloadGames()
@@ -684,6 +714,8 @@ final class LauncherSettings: ObservableObject {
             .sharedReadOnly: sharedReadOnly,
             .steamClient: steamClient.rawValue, .followMacTime: followMacTime,
             .vulkanDriver: vulkanDriver.rawValue, .wmtr: wmtr, .wmtrLibrary: wmtrLibrary,
+            .gptk: gptk, .gptkFramework: gptk ? gptkFramework : "",
+            .asyncShaderCompile: asyncShaderCompile,
         ]
         var s: [Key: String] = [:]
         for (k, v) in values where k.nextStart && overrides[k] == nil { s[k] = "\(v)" }

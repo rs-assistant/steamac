@@ -407,6 +407,153 @@
 #              unbound sparse buffers, keep the existing path. Repro: test/copy-buffer-null.py <dylib>
 #              (six NULL-source/destination/both cases crash before; after, 1024 calls per case log
 #              once, then a valid copy succeeds; dense and unbound-sparse controls pass before/after).
+#   0092       steamac: vkCreateGraphicsPipelines rejects a complete graphics pipeline without a vertex (or
+#              mesh) shader before compiling, logging its stages, libraries and flags. STEAMAC-AH
+#              (1.9.13, M4 Pro) faulted kk_cmd_bind_shaders+128 (`ldr x8, [x26, #0xe8]`, x26 = the NULL
+#              vertex kk_shader) and took the VM process down; KosmicKrisp exposes neither pipeline
+#              libraries nor shader objects, so the pipeline came without a vertex stage. Venus keeps
+#              a placeholder and drops its draws. Repro: REPRO_CASE=sentry-ah host/moltenvk/repro/run.sh
+#              <dylib> (a fragment-only pipeline faulted the process before; vertex + fragment control).
+#   0094       steamac: single-layer non-array 2D views with an explicit overflowing layer count
+#              retain their one real slice before Mesa/Metal narrowing (STEAMAC-G: layers 0+65536/1,
+#              RGBA8 1920x288 and 1952x288, flags 0x8, usage 0x480097). Empty ranges, arrays and
+#              volumes remain rejected as in 0065. No format/backing substitution. Venus creates
+#              views asynchronously, so rejecting the otherwise usable slice killed the context.
+#              Repro: image_views.c, exact shapes and usage-pNext control, dynamic-render clear and
+#              every RGBA8 readback byte checked; all thirteen original cases still pass.
+#   0095       steamac: rejected image views identify their guest application/engine, full image and
+#              view shape, swizzles and bounded pNext chain (usage override and sliced-view fields).
+#              STEAMAC-G's RGBA8 -> R8 producer is not yet proven: the usage mask and 65536 arithmetic
+#              point to Zink, not REMAINING or a uint16 Venus wire conversion; nearby explorer.exe
+#              teardown does not identify the failing context. Keep 0066's format rejection rather
+#              than return a view with unproven pixels or reintroduce Metal's assertion.
+#              Repro: image_views.c, incompatible 1920/1952x288 and usage-pNext controls.
+#   0096       steamac: diagnose command-allocator storage growth before Metal encoder creation,
+#              encoder end and command-buffer end (STEAMAC-AK/AP/AN/AX). Doubling process-wide
+#              high waters (64 MiB allocator heaps / 1024 KK encoders) include allocator identities
+#              and bytes, per-Metal-buffer encoder counts, whole-recording counts, upload/large
+#              BO bytes, pool cache counts, residency allocation count and last-committed bytes,
+#              and Metal resource bytes; MESA_KK_DEBUG=cbs logs every recording. Allocator storage
+#              is not fully included in MTLDevice.currentAllocatedSize. No reset/lifetime change:
+#              shared allocators can still back executable siblings. The reported IOGPU +512
+#              branch aborts after a pooled-resource allocation returns NULL, not the separate
+#              out-of-range resource-class assertion. Neither a KK leak nor a fixed slot limit
+#              is proven. On M1 Max, 1024 render/fill pairs use ~362 MB of allocator heaps but
+#              ~3.8 MB of Metal resources; repeated completed recordings plateau (~730 MB with
+#              two executable siblings). Repro: REPRO_CASE=command-allocator REPRO_DRIVER=kosmickrisp
+#              host/moltenvk/repro/run.sh <dylib>. Diagnostics fail before / pass after; no exact
+#              game-crash reproduction. libMetalMetricsInterpose can load through FramePacing
+#              even with MTL_HUD_ENABLED=0: this is not proof Apple's HUD was enabled.
+#   0098       steamac: rejected image views log the real image/view format features and
+#              differences, external-memory types, texel-block dimensions/sizes and the
+#              BLOCK_TEXEL_VIEW_COMPATIBLE flag (STEAMAC-G/A). On M1 Max R8/RGBA8 expose
+#              identical features and exact usage 0x480097 queries succeed; Zink has no
+#              R8 -> RGBA8 fallback. BC3 -> RGBA8 is incompatible even with the block-view
+#              flag (16 vs 4 bytes). No pixel substitution or change to view rejection.
+#              Repro: REPRO_CASE=sentry-g-views, 26 view cases including three real R8
+#              clear/readbacks at 1664/1920/1952x288, valid BC3 sRGB/16-byte block views,
+#              and diagnostic assertions that fail before / pass after 0098.
+#   0099       steamac: a render pipeline whose vertex function does not resolve in its library
+#              fails like any other compile failure, logged with the name, the library's
+#              functions, stage, entry points and MSL hashes, instead of Metal's process abort
+#              "vertexFunction must not be nil" (STEAMAC-BN/BP: M2, CS2; Metal aborts even with
+#              an NSError pointer). The program that named a missing function is not known yet.
+#              Repro: REPRO_CASE=sentry-bn; missing / fragment-stage / absent vertex functions
+#              abort the 1.9.14 driver and return NULL after; a valid pair draws 16 green pixels.
+#   0100       steamac: the device keeps its live image views; vkCmdBeginRenderPass2 names an
+#              attachment whose view was destroyed before Mesa's common code dereferences it
+#              (STEAMAC-BJ/BK: transition_attachment+60 read image_view->image = NULL of a freed,
+#              libmalloc-cleared view; DOOM 2016). Diagnostic only, recording is unchanged.
+#              Repro: REPRO_CASE=sentry-bj; a destroyed framebuffer view faults at the reported
+#              frames and offsets on 1.9.14 and is named first after; a live view logs nothing.
+#   0101       steamac: a graphics pipeline whose color attachment format the driver does not
+#              advertise as COLOR_ATTACHMENT fails creation, logged, instead of Metal's process
+#              abort "MTLPixelFormatBC6H_RGBUfloat is not color renderable" (STEAMAC-BN/D5 on
+#              1.9.15, Hunt: Showdown). Repro: REPRO_CASE=sentry-bn-bc6h aborts 1.9.15; after,
+#              creation fails and an RGBA8 control draws 16 green pixels.
+#   0102       steamac: graphics pipelines with mesh/task stages or without input assembly state
+#              fail creation (no mesh shading is exposed; 0092 accepts a mesh stage in place of a
+#              vertex shader) instead of reading a NULL state->ia in kk_gather_program
+#              (STEAMAC-CG/CH, Final Fantasy VII Rebirth). Repro: REPRO_CASE=sentry-cg-mesh faults
+#              1.9.15 at the reported kk_gather_program+724 <- kk_compile_shaders+672.
+#   0103       steamac: occlusion pools keep their heap indices in host memory for every CPU path
+#              and log (once per pool) and restore a GPU-visible entry something overwrote
+#              (STEAMAC-7C/7D: kk_ResetQueryPool read index 0xc4d80000 after a GPU address fault,
+#              AC Valhalla). Containment and diagnostics; the stray writer is not identified.
+#   0104       steamac: a recording starts another Metal command buffer (same allocator) every 4096
+#              encoders, between encoders and outside pre_gfx passes (STEAMAC-G/CT: Black Mesa's
+#              30,721 render passes in one Metal command buffer failed at commit with OutOfMemory
+#              and nothing ran; M1 Max fails past ~37,000 clear-only render passes, not a byte
+#              budget). Repro: REPRO_CASE=sentry-ct-encoders (40,000 render passes, dependent copies).
+#   0105       steamac: query pools of unsupported types (pipeline statistics, ...) report zero
+#              counters, available at vkCmdEndQuery; vkCmdBeginQuery took the occlusion path for
+#              them and, since 0103, faulted on a NULL oq_indices (STEAMAC-DN/DP, 1.9.16).
+#              Repro: REPRO_CASE=sentry-dn-statistics (sentry_ag statistics).
+#   0106       steamac: draws of one-time-submit command buffers wait at most
+#              MESA_KK_COMPILE_WAIT_MS (2 ms) per command buffer for a program still compiling,
+#              then are left out while it compiles at the head of the queue; the ring thread no
+#              longer waits out cold Metal compiles (50-750 ms each) under virglrenderer's
+#              submission lock (report ebc67619: Boltgun froze for 2.6-28 s with empty caches).
+#              MESA_KK_ASYNC_DRAWS=0 waits as before. Exports steamac_kk_compile_activity
+#              (programs queued/compiling and compiled) for the launcher's "Compiling shaders…".
+#   0107       steamac: dispatches of one-time-submit command buffers take the same budget and
+#              are left out while their program compiles; DXVK's compute programs (UE4's: 0.6-3 s
+#              each) were still compiling at their first dispatch, which held the ring 0.7 s a
+#              time (Boltgun cold minute: 17 s; with this: worst stall 0.35 s, 3,759 of ~3,900
+#              frames). Only in command buffers that began a render pass: compute-only ones
+#              (readbacks, gamescope's composite) still wait. MESA_KK_ASYNC_DISPATCHES=0 waits
+#              as before. MESA_KK_DEBUG=compiles logs slow pipeline creations and program waits
+#              on the ring thread.
+#   0108       steamac: trim completed MSL buffers to the source length plus the terminator.
+#              Keep geometric growth during generation and the original allocation on failure.
+#   0109       steamac: one compile pool for the process instead of one per VkDevice (gamescope,
+#              Steam, a game and the pre-cache each ran a worker per core: 2-3x the cores in
+#              Metal compiles). Programs wait in per-device min-heaps (kk_compile_queue.c); a free
+#              worker takes what a frame needs first (by first need, not last), then programs of
+#              devices that submitted within 1 s, then the rest; cheapest first by MSL size, aged
+#              by 0.5 s units. Device teardown drops its queue. test/compile_queue.c tests the
+#              order; MESA_KK_DEBUG=compiles logs MSL size, compile, queue and need times.
+#   0110       steamac: the translated MSL goes to the launcher's shader store (host/shader-store,
+#              namespace kk-msl) when the process opened it: one budget, eviction by last use,
+#              usage per game. Mesa's directory cache evicted by atime, which macOS does not update
+#              on reads. util/disk_cache: disk_cache_create_with_callbacks() (no directory) and
+#              values over 64 KB read again at their size. Without the store: Mesa's cache.
+#   0111       steamac: steamac_kk_compile_activity_on_screen for the launcher's "Compiling shaders"
+#              card: queued programs of devices that submitted within 1 s and urgent ones of the
+#              others, compiled ones a frame needed or of a device on screen; not Steam's shader
+#              pre-cache, which never submits (repro compile_pool.c: background).
+#   0112–0114  steamac: retain batch metadata through delayed feedback, pass only complete
+#              indices, drain Metal feedback before destroying resources on a lost device.
+#   0115       steamac: batch available-zero timestamps past the Metal counter limit; Rift
+#              Apart recorded 31.8 GiB of allocator heaps (STEAMAC-S). REPRO_CASE=queries.
+#   0116       steamac: retain the largest sampled Metal command allocator pair for the VM
+#              memory history, including timestamp splits. REPRO_CASE=command-allocator.
+#   0117       steamac: disk-backed application pipeline caches retain keys beyond 64 MiB
+#              of inline data (#107); release compute NIR after linking. REPRO_CASE=pipeline-cache.
+#   0118       steamac: bound idle Metal command heaps across pools and free them on trim
+#              or pool release; leave live siblings intact. REPRO_CASE=command-allocator.
+#   0119       steamac: skip empty MSAA passes after barriers and omit color resolves
+#              when suspending rendering. Include the Metal feedback
+#              outcome on the device-loss line (STEAMAC-G). REPRO_CASE=msaa-resolve.
+#   0120       steamac: never skip internal fills, updates, clears, blits or resolves for
+#              a frame's shader budget. Separate compile skips from encoded work in
+#              Metal diagnostics (STEAMAC-G). REPRO_CASE=compile-pool.
+#   0121       steamac: wait for cold programs with indirect buffers bound as storage.
+#              A skipped producer left a stale group count for the next dispatch
+#              (STEAMAC-G). REPRO_CASE=compile-pool.
+#   0122       steamac: isolate internal blit/resolve push descriptors from the game's
+#              pending and already uploaded set zero. REPRO_CASE=meta-push.
+#   0123       steamac: preserve the bound pipeline's sample count across meta passes
+#              and include render area offsets in attachmentless Metal targets.
+#              REPRO_CASE=attachmentless.
+#   0124       steamac: accumulate occlusion results until Vulkan resets the query,
+#              including across MSAA encoder restarts. REPRO_CASE=split-queries.
+#   0125       steamac (#174): report FP16 denormal preservation with 32_BIT_ONLY
+#              independence. vkd3d-proton needs both for Native16BitShaderOpsSupported
+#              (The Witcher 3 GTAO drew blocks). REPRO_CASE=fp16-denorm.
+#   0126       steamac: skip unroll work for culled indirect draws and restart scans
+#              when disabled. Skip runs of restart indices in parallel (STEAMAC-G).
+#              REPRO_CASE=provoking-last.
 #
 # Two meson builds: (1) the host compiler tools mesa_clc + vtn_bindgen2 against Homebrew LLVM
 # (shared) and SPIRV-LLVM-Translator, installed into work/build/host-kosmickrisp/clc; (2) the driver
@@ -453,10 +600,13 @@ xcrun --find metal > /dev/null
 for dep in $BREW_DEPS; do
 	brew list --versions "$dep" > /dev/null 2>&1 || brew install "$dep"
 done
+# The first Python >= 3.10: a versioned name, else Homebrew's python3 (a newer release
+# than the names below), else the one on PATH.
 python=
-for v in 3.14 3.13 3.12 3.11 3.10; do
-	if command -v "python$v" > /dev/null 2>&1; then
-		python=$(command -v "python$v")
+for p in python3.14 python3.13 python3.12 python3.11 python3.10 "$(brew --prefix)/bin/python3" python3; do
+	if command -v "$p" > /dev/null 2>&1 &&
+		"$p" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2> /dev/null; then
+		python=$(command -v "$p")
 		break
 	fi
 done
@@ -528,6 +678,18 @@ test_cc "$("$work/venv/bin/python3" "$here/test/util-cflags.py" "$work/build" sr
 	"$work/build/src/util/libmesa_util.a" "$work/build/src/util/blake3/libblake3.a" \
 	"$work/build/src/c11/impl/libmesa_util_c11.a" -lz -lpthread -framework CoreFoundation -o "$noi"
 "$noi"
+
+# --- compile pool order (0109): the scheduler alone, against a brute-force model
+cq=$work/compile_queue
+eval xcrun clang $("$work/venv/bin/python3" "$here/test/util-cflags.py" "$work/build" src/kosmickrisp/vulkan/kk_compile_queue.c) \
+	-I"$src/src/kosmickrisp/vulkan" "$src/src/kosmickrisp/vulkan/kk_compile_queue.c" "$here/test/compile_queue.c" -o "$cq"
+"$cq"
+
+# --- keep a faulting batch's metadata across late and out-of-order feedback (0112)
+qh=$work/queue_history
+xcrun clang -std=c11 -Wall -Wextra -Werror -O1 -I"$src/src/kosmickrisp/vulkan" \
+	"$here/test/queue_history.c" -o "$qh"
+"$qh"
 
 # --- stage
 stage=$work/stage
@@ -639,6 +801,39 @@ mv -f "$lib.tmp.$$" "$lib"
 	echo "  0089 = steamac: opt-in MESA_KK_DEBUG=syncs traces queue synchronization and CPU waits past 1 s (STEAMAC-94)"
 	echo "  0090 = steamac: materialize deep MSL selection predicates past depth 128 (Metal's 256 bracket limit, STEAMAC-G)"
 	echo "  0091 = steamac: skip vkCmdCopyBuffer[2] with NULL buffer handles, bounded warning (STEAMAC-9S/9T)"
+	echo "  0092 = steamac: reject graphics pipelines without a vertex shader, logged (STEAMAC-AH)"
+	echo "  0094 = steamac: overflowing non-array views of single-layer 2D images retain the real slice (STEAMAC-G)"
+	echo "  0095 = steamac: rejected image views identify their guest producer, full shape and pNext arguments"
+	echo "  0096 = steamac: bounded command-allocator/encoder/upload growth diagnostics before Metal calls (STEAMAC-AK/AP/AN/AX)"
+	echo "  0098 = steamac: rejected image views log real format features, external memory and block compatibility (STEAMAC-G)"
+	echo "  0099 = steamac: render pipelines whose vertex function does not resolve fail, logged, instead of aborting (STEAMAC-BN/BP)"
+	echo "  0100 = steamac: render pass begin names attachments whose image view was destroyed (STEAMAC-BJ/BK)"
+	echo "  0101 = steamac: pipelines with non-renderable color attachment formats fail, logged, instead of Metal aborting (STEAMAC-BN/D5)"
+	echo "  0102 = steamac: mesh/task pipelines and pipelines without input assembly state fail, logged (STEAMAC-CG/CH)"
+	echo "  0103 = steamac: occlusion query indices from a host copy; overwritten GPU-visible entries logged and restored (STEAMAC-7C/7D)"
+	echo "  0104 = steamac: Metal command buffers split every 4096 encoders; one with ~37k+ render passes ran nothing (STEAMAC-G/CT)"
+	echo "  0105 = steamac: unsupported query pool types report zero counters; BeginQuery faulted on them since 0103 (STEAMAC-DN/DP)"
+	echo "  0106 = steamac: draws left out while their program compiles (2 ms budget per command buffer); compile counters for the launcher"
+	echo "  0107 = steamac: dispatches of frame command buffers left out too while their program compiles (MESA_KK_ASYNC_DISPATCHES=0 waits)"
+	echo "  0108 = steamac: trim finished MSL source buffers to release unused capacity"
+	echo "  0109 = steamac: one compile pool for the process; urgent, on-screen devices, then idle ones; cheapest MSL first"
+	echo "  0110 = steamac: translated shaders in the launcher's shader store (one budget, last-use eviction); Mesa's cache without it"
+	echo "  0111 = steamac: compile counters of what the screen waits for (not Steam's background pre-cache), for the launcher"
+	echo "  0112 = steamac: delayed GPU-fault feedback keeps its command batch and reports OOM residency (STEAMAC-G)"
+	echo "  0113 = steamac: indexed draws accept valid Vulkan buffers with a partial trailing index"
+	echo "  0114 = steamac: drain Metal commits before releasing device resources after loss"
+	echo "  0115 = steamac: batch contiguous exhausted timestamp writes outside render encoders (STEAMAC-S)"
+	echo "  0116 = steamac: sampled command allocator peak in VM memory history"
+	echo "  0117 = steamac: compact disk-backed pipeline caches and release compute NIR (#107)"
+	echo "  0118 = steamac: bound idle Metal command heaps and honor pool trim and release"
+	echo "  0119 = steamac: avoid empty MSAA restarts and report the Metal command outcome"
+	echo "  0120 = steamac: keep internal operations outside the frame shader budget"
+	echo "  0121 = steamac: wait for programs writing indirect command buffers"
+	echo "  0122 = steamac: isolate push descriptors during blits and resolves"
+	echo "  0123 = steamac: preserve sample count and render area bounds without attachments"
+	echo "  0124 = steamac: accumulate occlusion queries across Metal encoders"
+	echo "  0125 = steamac: report FP16 denormal preservation for native 16-bit D3D12 shaders (#174)"
+	echo "  0126 = steamac: skip culled unrolls and bound restart scans on indexed draws"
 	echo
 	echo "Known gaps (host/moltenvk/repro/run.sh): transform feedback with strip geometry shaders and"
 	echo "the overflow counter (draft !44928)."

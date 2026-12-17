@@ -4,8 +4,9 @@
 # overlay (lowerdir=<layer>/usr:<rootfs>/usr), see guest/initramfs/init.
 # Contents: guest/layer/usr (steamac files) + work/out/mesa-venus/usr (Venus
 # ICDs, the patched zink GL stack and the x86_64 fault reporter from
-# guest/mesa; required unless ALLOW_NO_VENUS=1) + the fx-progress-agent binary
-# built by step 25 from guest/progress-agent.
+# guest/mesa; required unless ALLOW_NO_VENUS=1) + the direct Neptune payload
+# from guest/neptune when an opt-in GPTK build made it (STEAMAC_GPTK=1, see build.sh)
+# + the fx-progress-agent binary built by step 25.
 set -euo pipefail
 . /src/scripts/config.env
 
@@ -32,19 +33,56 @@ fi
 
 # DXMT for the launcher's D3D11 on Metal setting (steam-gfx-path): DXMT's PE dlls (Wine builtins:
 # d3d11, dxgi, d3d10core, winemetal) and the wmtr guest client winemetal.so, staged in /work/out/dxmt by
-# host/dxmt/build.sh. Optional: without it the layer offers only the Vulkan path.
+# host/dxmt/build.sh. Optional: without it the layer does not offer DXMT.
 DXMT=/work/out/dxmt
-if [[ -f $DXMT/x86_64-unix/winemetal.so ]]; then
-    install -d "$ST/usr/lib/steamac/dxmt/x86_64-windows" "$ST/usr/lib/steamac/dxmt/x86_64-unix"
-    for f in d3d11 dxgi d3d10core winemetal; do
-        install -m 0644 "$DXMT/x86_64-windows/$f.dll" "$ST/usr/lib/steamac/dxmt/x86_64-windows/$f.dll"
-    done
-    install -m 0644 "$DXMT/x86_64-unix/winemetal.so" "$ST/usr/lib/steamac/dxmt/x86_64-unix/winemetal.so"
+dxmt_info=ABSENT
+for arch in x86_64 aarch64; do
+    if [[ -f $DXMT/$arch-unix/winemetal.so ]]; then
+        install -d "$ST/usr/lib/steamac/dxmt/$arch-windows" "$ST/usr/lib/steamac/dxmt/$arch-unix"
+        for f in d3d11 dxgi d3d10core winemetal; do
+            install -m 0644 "$DXMT/$arch-windows/$f.dll" "$ST/usr/lib/steamac/dxmt/$arch-windows/$f.dll"
+        done
+        install -m 0644 "$DXMT/$arch-unix/winemetal.so" "$ST/usr/lib/steamac/dxmt/$arch-unix/winemetal.so"
+    fi
+done
+if [[ -d $ST/usr/lib/steamac/dxmt ]]; then
     dxmt_info=$(cd "$DXMT" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
     echo "[layer] included DXMT from $DXMT ($dxmt_info)"
-else
-    dxmt_info=ABSENT
 fi
+
+# Only the direct Neptune client for D3D11/12; no Dozen or host framework files. Optional: GPTK
+# is not built by default (it lets the guest hand D3DMetal raw host pointers), so the layer has
+# it only when an opt-in build left work/out/neptune-payload; scripts/guest-artifacts.py binds
+# its presence (receipt + bytes) or its absence. stage-d3dmetal-tool.py only runs with
+# steamac.gptk=1, which a launcher without the GPTK worker never sets.
+NEPTUNE=/work/out/neptune-payload
+neptune_target=$ST/usr/lib/steamac/neptune-payload
+neptune_info=ABSENT
+[[ ! -L $NEPTUNE ]] || { echo "[layer] $NEPTUNE is a symlink" >&2; exit 1; }
+if [[ -e $NEPTUNE ]]; then
+    for f in x86_64-windows/{d3d11,dxgi,d3d12,nptunix}.dll aarch64-windows/nptunix.dll aarch64-unix/nptunix.so; do
+        [[ -f $NEPTUNE/$f && -s $NEPTUNE/$f && ! -L $NEPTUNE/$f ]] \
+            || { echo "[layer] missing or invalid $NEPTUNE/$f: rerun guest/neptune/build.sh (GPTK opt-in) or remove $NEPTUNE" >&2; exit 1; }
+        install -D -m 0644 "$NEPTUNE/$f" "$neptune_target/$f"
+    done
+    neptune_info=$(cd "$neptune_target" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+    echo "[layer] included Neptune from $NEPTUNE ($neptune_info)"
+fi
+
+# Fossilize's replayer for steam-shader-precache (pipelines compiled into the Mac's caches while no
+# game runs), staged in /work/out/fossilize by guest/fossilize/build.sh. Optional: without it the
+# service exits at once.
+FOSSILIZE=/work/out/fossilize
+fossilize_info=ABSENT
+if [[ -x $FOSSILIZE/usr/lib/steamac/fossilize-replay ]]; then
+    install -m 0755 "$FOSSILIZE/usr/lib/steamac/fossilize-replay" "$ST/usr/lib/steamac/fossilize-replay"
+    fossilize_info=$(sha256sum "$FOSSILIZE/usr/lib/steamac/fossilize-replay" | cut -c1-16)
+    echo "[layer] included fossilize-replay from $FOSSILIZE ($fossilize_info)"
+fi
+[[ -x $ST/usr/lib/steamac/steam-shader-precache ]] \
+    && grep -q '^ExecStart=/usr/lib/steamac/steam-shader-precache$' "$ST/usr/lib/systemd/user/steamac-shader-precache.service" \
+    && [[ -L $ST/usr/lib/systemd/user/gamescope-session.target.wants/steamac-shader-precache.service ]] \
+    || { echo "[layer] steam-shader-precache (script, steamac-shader-precache.service, gamescope wants) missing" >&2; exit 1; }
 
 AGENT=/work/cache/progress-agent/fx-progress-agent
 [[ -x $AGENT ]] || { echo "[layer] $AGENT missing: run step 25 (scripts/build-image.sh layer does)" >&2; exit 1; }
@@ -88,6 +126,15 @@ grep -q 'fx-progress-agent sleep suspend$' "$ST/usr/lib/systemd/system/systemd-s
     && grep -q '^PathExists=/home/steamos/.local/share/steamac/compact-request$' \
         "$ST/usr/lib/systemd/system/fx-compact-disk.path" \
     || { echo "[layer] fx-compact-disk (compact-disk script / path+service / multi-user wants) missing" >&2; exit 1; }
+# Give spare memory back to the Mac: same pattern, drop_caches + compact_memory as root.
+[[ -x $ST/usr/lib/steamac/reclaim-memory ]] \
+    && [[ -f $ST/usr/lib/systemd/system/fx-reclaim-memory.service \
+          && -f $ST/usr/lib/systemd/system/fx-reclaim-memory.path ]] \
+    && [[ -L $ST/usr/lib/systemd/system/multi-user.target.wants/fx-reclaim-memory.path ]] \
+    && grep -q '^ExecStart=/usr/lib/steamac/reclaim-memory$' "$ST/usr/lib/systemd/system/fx-reclaim-memory.service" \
+    && grep -q '^PathExists=/home/steamos/.local/share/steamac/reclaim-request$' \
+        "$ST/usr/lib/systemd/system/fx-reclaim-memory.path" \
+    || { echo "[layer] fx-reclaim-memory (reclaim-memory script / path+service / multi-user wants) missing" >&2; exit 1; }
 
 # Sanity: the pieces the initramfs and the A/B flow depend on.
 for f in usr/bin/splctl usr/lib/rauc/post-install.sh usr/lib/steamac/kernelsetup.sh \
@@ -95,13 +142,17 @@ for f in usr/bin/splctl usr/lib/rauc/post-install.sh usr/lib/steamac/kernelsetup
          usr/lib/steamac/steam-shader-defaults usr/lib/steamac/steam-client usr/lib/steamac/steam-gfx-path \
          usr/lib/steamac/nested-desktop usr/lib/steamac/desktop-bin/kwin_wayland_wrapper \
          usr/lib/steamac/desktop-bin/steamosctl usr/lib/steamos/gamescope-session \
-         usr/lib/steamac/compact-disk; do
+         usr/lib/steamac/compact-disk usr/lib/steamac/reclaim-memory; do
     [[ -x $ST/$f ]] || { echo "[layer] $f missing or not executable" >&2; exit 1; }
     bash -n "$ST/$f"
 done
-# steam-gfx-path's Python helper (Proton Experimental as Steam's default tool while DXMT is on).
+[[ -x $ST/usr/lib/steamac/steam-native-resolution && -x $ST/usr/lib/steamac/steam-idle-screensaver ]] \
+    || { echo "[layer] Steam display defaults helpers missing or not executable" >&2; exit 1; }
+# steam-gfx-path's helpers: DXMT games' compatibility tool and the thin DXMT tools.
 [[ -x $ST/usr/lib/steamac/steam-compat-default ]] \
     || { echo "[layer] usr/lib/steamac/steam-compat-default missing or not executable" >&2; exit 1; }
+[[ -x $ST/usr/lib/steamac/steam-dxmt-tool ]] \
+    || { echo "[layer] usr/lib/steamac/steam-dxmt-tool missing or not executable" >&2; exit 1; }
 [[ -f $ST/usr/lib/systemd/user/steam.service.d/50-steamac.conf ]] \
     || { echo "[layer] steam.service drop-in missing" >&2; exit 1; }
 [[ ! -e $ST/usr/lib/systemd/user/steam.service && ! -e $ST/usr/share/deckard/RUNSTEAM.sh ]] \
@@ -111,10 +162,10 @@ grep -q 'ExecStartPre=/usr/lib/steamac/steam-client' "$ST/usr/lib/systemd/user/s
     || { echo "[layer] steam.service client setup or watcher missing" >&2; exit 1; }
 ls "$ST"/usr/lib/steamac/masks.d/*.list >/dev/null
 grep -q 'ExecStartPre=-/usr/lib/steamac/steam-gfx-path' "$ST/usr/lib/systemd/user/steam.service.d/50-steamac.conf" \
-    && grep -q '^ExecStart=/usr/lib/steamac/steam-gfx-path --watch$' "$ST/usr/lib/systemd/user/steamac-gfx-path.service" \
-    && [[ -L $ST/usr/lib/systemd/user/gamescope-session.target.wants/steamac-gfx-path.service \
-          && -L $ST/usr/lib/systemd/user/plasma-session.target.wants/steamac-gfx-path.service ]] \
-    || { echo "[layer] steam-gfx-path (steam.service ExecStartPre, steamac-gfx-path.service) missing" >&2; exit 1; }
+    || { echo "[layer] steam-gfx-path (steam.service ExecStartPre) missing" >&2; exit 1; }
+[[ -x $ST/usr/lib/steamac/stage-d3dmetal-tool.py ]] \
+    && grep -Fxq 'ExecStartPre=-/usr/lib/steamac/stage-d3dmetal-tool.py --boot' "$ST/usr/lib/systemd/user/steam.service.d/50-steamac.conf" \
+    || { echo "[layer] D3DMetal staging script or steam.service ExecStartPre missing" >&2; exit 1; }
 
 # Manager drop-ins must survive staging (including the Venus merge). The
 # initramfs mounts this /usr before starting PID 1; no /etc modification needed.
@@ -127,7 +178,7 @@ done
 # layer-release: content hash (excluding itself) so a boot log identifies the layer.
 tree_hash=$(cd "$ST" && find usr -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
 cat > "$ST/usr/lib/steamac/layer-release" <<EOF
-steamac-layer content=$tree_hash rootfs-pin=$STEAMOS_BUILDID venus=$venus_info dxmt=$dxmt_info
+steamac-layer content=$tree_hash rootfs-pin=$STEAMOS_BUILDID venus=$venus_info dxmt=$dxmt_info neptune=$neptune_info fossilize=$fossilize_info
 EOF
 
 # Directory/file modes come from the repo checkout; normalise and make root-owned.
@@ -138,5 +189,6 @@ find "$ST" -type f ! -perm -u+x -exec chmod 0644 {} +
 epoch=${SOURCE_DATE_EPOCH:-1767225600}
 rm -f "$OUT.tmp"
 mkfs.erofs -zlz4hc -T "$epoch" -U 5fea1f2a-0c6b-4d5e-9a1e-0000000000a1 --all-root -L steamac-layer "$OUT.tmp" "$ST" >/dev/null
+cp "${AGENT%/*}/rustc-version" "$OUT.rustc-version"
 mv "$OUT.tmp" "$OUT"
 echo "[layer] $OUT: $(stat -c %s "$OUT") bytes; $(cat "$ST/usr/lib/steamac/layer-release")"

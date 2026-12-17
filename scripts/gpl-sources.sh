@@ -13,10 +13,17 @@ ST=$(mktemp -d "$ROOT/work/scratch/gpl-sources.XXXXXXXX")
 trap 'rm -rf "$ST"' EXIT
 mkdir -p "$ST/repo" "$ST/sources"
 
+builder_recipe=docker/steamac.disk-builder.Dockerfile
+kernel_recipe=docker/steamac.kernel.Dockerfile
+if [[ $REF != HEAD ]] && ! git -C "$ROOT" cat-file -e "$REF:$builder_recipe" 2>/dev/null; then
+    builder_recipe=scripts/builder/Dockerfile
+    kernel_recipe=guest/kernel/Dockerfile
+fi
+
 if [[ $REF == HEAD ]]; then
     # Include local, not-yet-committed changes in the sources for a local build.
     cp "$ROOT/host/launcher/Info.plist" "$ST/Info.plist"
-    for path in scripts/config.env scripts/steps/20-initramfs.sh scripts/builder/Dockerfile \
+    for path in scripts/config.env scripts/steps/20-initramfs.sh "$builder_recipe" "$kernel_recipe" \
                 scripts/build-image.sh guest/initramfs/init; do
         mkdir -p "$ST/repo/$(dirname "$path")"
         cp "$ROOT/$path" "$ST/repo/$path"
@@ -32,7 +39,7 @@ if [[ $REF == HEAD ]]; then
 else
     git -C "$ROOT" rev-parse --verify "$REF^{commit}" >/dev/null
     git -C "$ROOT" archive "$REF" host/launcher/Info.plist scripts/config.env \
-        scripts/steps/20-initramfs.sh scripts/builder/Dockerfile scripts/build-image.sh \
+        scripts/steps/20-initramfs.sh "$builder_recipe" "$kernel_recipe" scripts/build-image.sh \
         guest/initramfs/init guest/kernel | tar -xf - -C "$ST/repo"
     cp "$ST/repo/host/launcher/Info.plist" "$ST/Info.plist"
     rm -rf "$ST/repo/host"
@@ -100,10 +107,24 @@ if [[ -f $ST/repo/host/dxmt/pin.env ]]; then
     copy_source "$ROOT/work/cache/dxmt/mingw-directx-headers-$headers_commit.tar.gz" \
         "https://github.com/misyltoad/mingw-directx-headers/archive/$headers_commit.tar.gz" \
         "$headers_sha" "mingw-directx-headers-$headers_commit.tar.gz"
+    # The ARM64X winemetal.dll links Wine 11.2's winecrt0. Like the other optional DXMT
+    # sources above, include it regardless of local artifacts (also for historical refs).
+    wine_record=$(awk -F= '/^WINE_ARM64EC_SOURCE_(URL|SHA256)=/ { print $1, $2 }' "$ST/repo/host/dxmt/build.sh")
+    wine_url=$(printf '%s\n' "$wine_record" | awk '$1 == "WINE_ARM64EC_SOURCE_URL" { print $2 }')
+    wine_sha=$(printf '%s\n' "$wine_record" | awk '$1 == "WINE_ARM64EC_SOURCE_SHA256" { print $2 }')
+    wine_notes=
+    if [[ $wine_url == https://* && $wine_sha =~ ^[[:xdigit:]]{64}$ ]]; then
+        copy_source "$ROOT/work/cache/dxmt/wine-11.2.tar.xz" "$wine_url" "$wine_sha" "wine-11.2.tar.xz"
+        wine_notes="
+The optional ARM64EC payload adds aarch64-windows/{d3d11,dxgi,d3d10core,winemetal}.dll
+and aarch64-unix/winemetal.so from the same DXMT source (build steps pe-arm64ec,
+client-arm64, payload-arm64ec). Its winemetal.dll links Wine 11.2's winecrt0
+(LGPL-2.1-or-later): sources/wine-11.2.tar.xz (SHA-256 $wine_sha)."
+    fi
     dxmt_notes="
 DXMT graphics path (LGPL-2.1-or-later): libwmtr_host.dylib and the guest layer's
 /usr/lib/steamac/dxmt/x86_64-windows/{d3d11,dxgi,d3d10core,winemetal}.dll and
-x86_64-unix/winemetal.so. Complete DXMT source:
+x86_64-unix/winemetal.so.$wine_notes Complete DXMT source:
 sources/dxmt-$DXMT_COMMIT.tar.gz ($DXMT_REPO at that commit, SHA-256
 $DXMT_SHA256). Apply repo/host/dxmt/patches/*.patch in filename order with
 git apply. Extract sources/mingw-directx-headers-$headers_commit.tar.gz into
@@ -194,12 +215,12 @@ contains SHA-256 checksums for both busybox source tarballs.
 Image: Linux $KVER, sources/linux-$KVER.tar.xz (SHA-256 $KSHA256), patched in
 filename order with repo/guest/kernel/patches/*.patch. The kernel config is
 repo/guest/kernel/config-steamac (and its generating fragments are in
-repo/guest/kernel/config/). Follow repo/guest/kernel/build.sh, Dockerfile and
+repo/guest/kernel/config/). Follow repo/guest/kernel/build.sh, repo/$kernel_recipe and
 container-build.sh; build.sh verifies the tarball, applies patches with -F0,
 merges config fragments, builds arm64 Image and saves the resolved config.
 
 initramfs.cpio.gz: built by repo/scripts/steps/20-initramfs.sh using the pinned
-repo/scripts/config.env and repo/scripts/builder/Dockerfile (the builder image
+repo/scripts/config.env and repo/$builder_recipe (the builder image
 is provisioned by repo/scripts/build-image.sh). /init is
 repo/guest/initramfs/init. Its static binaries are:
   /bin/busybox: Debian busybox-static $binary_version (source busybox

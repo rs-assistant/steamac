@@ -6,21 +6,24 @@ import Foundation
 /// supervisor stays in the foreground: it owns gvproxy (restarted per boot), restores the
 /// terminal, forwards signals, cleans up, and relaunches the VM when the child left a reboot
 /// marker (guest-initiated restart). Info.plist's LSUIElement keeps the supervisor out of the
-/// Dock: it never runs NSApplication, so its Finder launch would bounce forever beside the VM
-/// process's icon. Whoever shows UI (VM window, first run, crash offer, launch alerts) switches
-/// itself to `.regular`.
+/// Dock while the VM runs: it doesn't start AppKit, so its Finder launch doesn't bounce beside
+/// the VM process's icon. Whoever shows UI (VM window, first run, crash offer, launch alerts)
+/// switches itself to `.regular`.
 enum Supervisor {
     static let childEnv = "STEAMAC_VM_CHILD"
     static let runDirEnv = "STEAMAC_RUN_DIR"
     static let netSockEnv = "STEAMAC_NET_SOCK"
     static let bootEnv = "STEAMAC_BOOT"
     static let frameEnv = "STEAMAC_WINDOW_FRAME"
+    private static let shrinkEnv = "STEAMAC_SHRINK_BOOT"
 
     static var isChild: Bool { ProcessInfo.processInfo.environment[childEnv] == "1" }
     static var runDir: String? { ProcessInfo.processInfo.environment[runDirEnv] }
     static var netSocket: String? { ProcessInfo.processInfo.environment[netSockEnv] }
     static var bootNumber: Int { Int(ProcessInfo.processInfo.environment[bootEnv] ?? "1") ?? 1 }
     static var windowFrame: String? { ProcessInfo.processInfo.environment[frameEnv] }
+    static var isShrinkBoot: Bool { isChild && ProcessInfo.processInfo.environment[shrinkEnv] == "1" }
+    static func shrinkResultMarker(_ dir: String) -> String { dir + "/shrink-result" }
     static func rebootMarker(_ dir: String) -> String { dir + "/reboot" }
     /// Sparkle prepared an update (SparkleUpdates): it installs once this launcher exits, so no
     /// VM process boots from the bundle again.
@@ -46,9 +49,12 @@ enum Supervisor {
         }
     }
 
+    private static let signalQueue = DispatchQueue(label: "steamac.signals")
+    // Accessed only on signalQueue.
     nonisolated(unsafe) private static var childPid: pid_t = 0
+    nonisolated(unsafe) private static var offerCancelled = false
     /// The running VM process (0 between boots).
-    static var vmPid: pid_t { childPid }
+    static var vmPid: pid_t { signalQueue.sync { childPid } }
     nonisolated(unsafe) private static var signalSources: [DispatchSourceSignal] = []
 
     /// Remove /tmp/steamac-<pid> run dirs whose launcher is gone (left behind by kill -9).
@@ -107,15 +113,22 @@ enum Supervisor {
         }
 
         // Forward termination/dump signals to the VM process (it implements the policy:
-        // first request = guest power key, a later one = force quit). Without one (the offer
-        // after an unexpected exit is up) a termination signal closes that offer.
-        let queue = DispatchQueue(label: "steamac.signals")
+        // first request = guest power key, a later one = force quit). Without a VM, a
+        // termination signal cancels the offer, including while exit reports are flushing
+        // before any AppKit run loop exists to handle the dismissal.
         for sig in [SIGINT, SIGTERM, SIGHUP, SIGUSR1] {
             signal(sig, SIG_IGN)
-            let s = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+            let s = DispatchSource.makeSignalSource(signal: sig, queue: signalQueue)
             s.setEventHandler {
-                if childPid > 0 { kill(childPid, sig) }
-                else if sig != SIGUSR1 { DispatchQueue.main.async { MainActor.assumeIsolated { CrashOffer.dismiss() } } }
+                if childPid > 0 {
+                    kill(childPid, sig)
+                } else if sig != SIGUSR1 && !offerCancelled {
+                    offerCancelled = true
+                    DispatchQueue.main.async {
+                        guard signalQueue.sync(execute: { offerCancelled }) else { return }
+                        MainActor.assumeIsolated { CrashOffer.dismiss() }
+                    }
+                }
             }
             s.resume()
             signalSources.append(s)
@@ -125,6 +138,7 @@ enum Supervisor {
         var boot = 1
         var frame: String?
         while true {
+            CrashReporting.supervisorClearBoot(runDir: dir)
             var o: Options
             do {
                 o = try resolve()
@@ -155,6 +169,18 @@ enum Supervisor {
             } catch {
                 log("grow-disk: \(error)")
                 MainActor.assumeIsolated { AppBundle.alertIfLaunchedFromFinder("SteamOS disk could not be grown", error.localizedDescription) }
+                cleanup()
+                exit(1)
+            }
+            // A Shrink Disk on one of the disks: continue it from the journal on the disk (queued
+            // by Settings, or left by a launcher that went away). An unfinished filesystem
+            // phase gets one offline pass before the supervisor decides whether it can boot.
+            let shrinkBoot: Bool
+            do {
+                shrinkBoot = try DiskShrinker.resume(runDir: dir, disks: o.disks) == .guestPass
+            } catch {
+                log("shrink-disk: \(error)")
+                MainActor.assumeIsolated { AppBundle.alertIfLaunchedFromFinder("SteamOS disk could not be shrunk", error.localizedDescription) }
                 cleanup()
                 exit(1)
             }
@@ -193,10 +219,12 @@ enum Supervisor {
             env[frameEnv] = frame
             env[profileDriverEnv] = profileBoot?.driver
             env[profileLaunchEnv] = profileBoot.map { String($0.appid) }
+            env[shrinkEnv] = shrinkBoot ? "1" : nil
+            let shrinkResult = shrinkResultMarker(dir)
+            if shrinkBoot { try? FileManager.default.removeItem(atPath: shrinkResult) }
             CrashReporting.supervisorBoot(o, boot: boot, runDir: dir, env: &env)
             let vmExit = spawnAndWait(exe, CommandLine.arguments, env)
             let status = vmExit.status
-            childPid = 0
             if var t = savedTermios { tcsetattr(STDIN_FILENO, TCSANOW, &t) }
             remotePlay?.stop()
             remotePlay = nil
@@ -208,12 +236,50 @@ enum Supervisor {
             }
             CrashReporting.vmExited(vmExit)
 
+            // Do not take any reboot/update marker from the one-shot VM. Complete or safely
+            // cancel the operation first. Unexpected termination leaves the on-disk journal.
+            // Force Quit (the way out of a shrink boot that hangs) is handled like a failed pass:
+            // the shrink is cancelled when home is still safe at its old size, else the journal
+            // stays for the next start; either way the launcher then exits.
+            let shrinkForceQuit = status == CrashReporting.forceQuitStatus
+            if shrinkBoot && (status == 0 || shrinkForceQuit) {
+                // Guest text (the reason): DiskShrinker.readResult bounds it for the alert and log.
+                let result = DiskShrinker.readResult(path: shrinkResult)
+                try? FileManager.default.removeItem(atPath: shrinkResult)
+                let failure = result.flatMap { $0.hasPrefix("failed ") ? String($0.dropFirst("failed ".count)) : nil }
+                let reason = failure.map(DiskShrinker.displayFailure)
+                do {
+                    if try DiskShrinker.finishGuestPass(disks: o.disks, checkedByGuest: result == "done", failure: failure) == .idle {
+                        let detail = shrinkForceQuit
+                            ? String(localized: "Force Quit cancelled the shrink. The disk keeps its size and partition table.")
+                            : (reason.flatMap { $0.isEmpty ? nil : $0 } ?? String(localized: "The shrink boot finished without fitting the filesystem to the chosen size. Check the log, free space inside SteamOS, or try again."))
+                        log("shrink-disk: \(detail); \(shrinkForceQuit ? "force quit" : "starting SteamOS with the original partition table")")
+                        MainActor.assumeIsolated {
+                            AppBundle.alertIfLaunchedFromFinder("SteamOS disk could not be shrunk", detail)
+                        }
+                    }
+                } catch {
+                    let detail = [reason, error.localizedDescription].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+                    log("shrink-disk: \(detail)")
+                    MainActor.assumeIsolated {
+                        AppBundle.alertIfLaunchedFromFinder("SteamOS disk could not be shrunk", detail)
+                    }
+                    cleanup()
+                    exit(1)
+                }
+                if shrinkForceQuit {
+                    cleanup()
+                    exit(status)
+                }
+                boot += 1
+                continue
+            }
             let marker = rebootMarker(dir)
             if FileManager.default.fileExists(atPath: updateMarker(dir)), FileManager.default.fileExists(atPath: marker) {
                 try? FileManager.default.removeItem(atPath: marker)
                 log("update: not booting again: the prepared update installs now that the launcher exits")
             }
-            if let contents = try? String(contentsOfFile: marker, encoding: .utf8) {
+            if !shrinkBoot, let contents = try? String(contentsOfFile: marker, encoding: .utf8) {
                 try? FileManager.default.removeItem(atPath: marker)
                 let text = contents.trimmingCharacters(in: .whitespacesAndNewlines)
                 if text == firstRunMarker {
@@ -228,7 +294,11 @@ enum Supervisor {
             // Unexpected exit (crash, error): offer Report a Problem before cleaning up (the
             // report reads this session's logs from the run dir).
             if CrashReporting.unexpectedExit(status: status, runDir: dir), CrashOffer.wanted(o) {
-                MainActor.assumeIsolated { CrashOffer.run(status: status, options: o, runDir: dir) }
+                MainActor.assumeIsolated {
+                    CrashOffer.run(status: status, options: o, runDir: dir, cancelled: {
+                        signalQueue.sync { offerCancelled }
+                    })
+                }
             }
             cleanup()
             exit(status)
@@ -264,7 +334,11 @@ enum Supervisor {
             log("error: cannot start VM process: \(String(cString: strerror(rc)))")
             return VMExit(status: 1)
         }
-        childPid = pid
+        signalQueue.sync {
+            childPid = pid
+            offerCancelled = false
+        }
+        defer { signalQueue.sync { childPid = 0 } }
         var exit = VMExit(status: 1, pid: pid)
         // NOTE_EXIT fires when the process becomes a zombie; its data carries NOTE_EXIT_DETAIL
         // bits (NOTE_EXIT_MEMORY = jetsam, the kernel's jetsam cause in the high bits). Not
@@ -283,6 +357,8 @@ enum Supervisor {
             }
             close(kq)
         }
+        // Like footprint, this is available only until waitpid reaps our child.
+        exit.reason = VMExit.KernelReason.read(pid: pid, includeSender: CrashReporting.collectSignalSender)
         exit.peakFootprint = VMExit.footprint(pid: pid)?.peak
         var status: Int32 = 0
         while waitpid(pid, &status, 0) < 0 {

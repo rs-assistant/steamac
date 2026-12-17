@@ -1,20 +1,19 @@
 #!/usr/bin/python3
-"""steamac: an x86-64 Proton for installed Windows games whose profiles request DXMT.
+"""steamac: select a DXMT tool only for installed Windows games whose profiles request it.
 
-DXMT's dlls are x86-64 Windows builds with a Wine unixlib, which only an x86-64 Proton can load (in
-Proton 11.0 (ARM64), ARM64EC Wine, d3d11.dll loads but winemetal's unix side does not come up and
-the game reports "could not load d3d11.dll"). The Steam client of this SteamOS maps every Windows
-title to "proton-stable", Proton 11.0 (ARM64), at priority 85. With the launcher's setting on
-(steamac.gfx=dxmt), steam-gfx-path runs `steam-compat-default dxmt` before Steam starts: an
-installed Windows game (libraryfolders.vdf's apps whose appinfo.vdf entry has type game/demo/
-application and an oslist with windows but not linux) with profile gfx=dxmt and no tool of its own
-gets a per-game CompatToolMapping entry in config.vdf for Proton 10.0 at priority 250, the entry Steam
-writes for a game set to a tool in its Properties. Steam downloads Proton 10.0 when such a game first
-needs it, and steam-gfx-path --watch fills it with DXMT. Proton 10.0 (proton_10, appid 3658110) is
-the newest x86-64 Proton this client installs: it runs in Steam Linux Runtime 3.0 under the FEX tool;
-Proton Experimental and the x86-64 Proton 11.0 need Steam Linux Runtime 4.0, which the arm64 client
-refuses ("Failed installing AppID 4183110 (Invalid platform)"). A game installed while Steam runs is
-mapped at the next Steam start.
+Prefer the thin ARM64EC tool built by steam-dxmt-tool over Proton 11.0 (ARM64), then its thin
+x86-64 tool over Proton 10.0 (x86-64 under FEX). Neither changes a stock Proton, so a game the
+user sets to any stock Proton keeps DXVK. Without either tool and without Proton 10.0, games go
+to Proton 10.0 (proton_10, appid 3658110) itself so that Steam downloads it: that run has DXVK,
+and the next Steam start builds the x86-64 tool and moves the games to it. With Proton 10.0 in
+place but no tool (one rejected or in use), DXMT games stay on Steam's default tool.
+Stock Proton 11 ARM64 stays on DXVK/Venus for all other games. Selection runs
+before Steam starts, only on a steamac.gfx=dxmt boot, using priority 250 (the
+priority of a tool chosen in Steam's Properties). Eligible appinfo entries are
+game/demo/application with Windows but not Linux in oslist. Installed games are
+read from libraryfolders.vdf. A game installed while Steam runs is mapped at the
+next Steam start. Our mappings move to the best available tool at each start;
+a user's explicit tool choice is preserved.
 
 Never the wildcard ("0"): Steam applies a high-priority wildcard to its tools too, mapped the FEX
 tool (3127680) to Proton, "updated" it to zero depots and emptied it, after which every x86-64 Proton
@@ -23,22 +22,26 @@ failed ("Tool 3127680 "fex" unsupported version 0").
 With the setting off (`vulkan`), or a profile no longer requesting DXMT, our entries are removed.
 The games it mapped are remembered in $STATE/compat-default.json; a game whose entry was changed in Steam since is left alone
 from then on. Steam is not running when this runs (ExecStartPre of steam.service); it rewrites
-config.vdf only when it exits. Every byte of config.vdf outside the entries is kept (the VDF helpers
-are mac-clock-format's).
+config.vdf only when it exits. The shared VDF helpers keep every byte outside the edited entries.
 Usage: steam-compat-default dxmt|vulkan
-Test overrides: STEAMAC_STEAM_ROOT, STEAMAC_GFX_STATE.
+Test overrides: STEAMAC_STEAM_ROOT, STEAMAC_GFX_STATE, STEAMAC_DXMT_DIR.
 """
 import json
 import os
 from pathlib import Path
-import re
 import struct
+import subprocess
 import sys
-import tempfile
 
-TOOL = "proton_10"
+from steam_vdf import atomic_write, vdf_entries, vdf_quote
+
+# Thin DXMT tools (steam-dxmt-tool variant, Steam tool name), best first.
+TOOLS = (("arm64ec", "steamac_dxmt_arm64ec"), ("x86_64", "steamac_dxmt_x86_64"))
+# Proton 10.0: mapped only for Steam to download the x86-64 tool's source.
+BOOTSTRAP = "proton_10"
+BOOTSTRAP_DIR = "Proton 10.0"
 # What Steam writes for a game set to a tool in its Properties (above its own mapping's 85).
-OURS = {"name": TOOL, "config": "", "priority": "250"}
+OURS = {"name": BOOTSTRAP, "config": "", "priority": "250"}
 MAPPING = ("InstallConfigStore", "Software", "Valve", "Steam", "CompatToolMapping")
 GAME_TYPES = {"game", "demo", "application"}
 
@@ -47,69 +50,11 @@ def log(text):
     print("steam-compat-default: " + text, file=sys.stderr)
 
 
-def atomic_write(path, text):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w") as out:
-            out.write(text)
-        os.chmod(tmp, path.stat().st_mode & 0o777 if path.exists() else 0o600)
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
-
-
-def vdf_unquote(token):
-    if not token.startswith('"'):
-        return token
-    return re.sub(r'\\([\\"nrt])', lambda m: {"n": "\n", "r": "\r", "t": "\t"}.get(m[1], m[1]), token[1:-1])
-
-
-def vdf_quote(value):
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + '"'
-
-
-def vdf_entries(text):
-    """Scalar spans, block closing offsets and block key offsets; every unrelated byte is retained."""
-    tokens = [m for m in re.finditer(r'//[^\n]*|"(?:\\.|[^"\\])*"|[{}]|[^\s{}"]+', text)
-              if not m[0].startswith("//")]
-    values, blocks, starts, stack = {}, {}, {}, []
-    i = 0
-    while i < len(tokens):
-        token = tokens[i]
-        if token[0] == "}":
-            if not stack:
-                raise ValueError("unbalanced VDF closing brace")
-            blocks[tuple(stack)] = token.start()
-            stack.pop()
-            i += 1
-            continue
-        if token[0] == "{" or i + 1 == len(tokens):
-            raise ValueError("incomplete VDF key/value")
-        key = vdf_unquote(token[0]).lower()
-        value = tokens[i + 1]
-        if value[0] == "{":
-            stack.append(key)
-            starts[tuple(stack)] = token.start()
-        elif value[0] == "}":
-            raise ValueError("missing VDF value")
-        else:
-            path = (*stack, key)
-            if path in values:
-                raise ValueError("duplicate VDF value")
-            values[path] = (vdf_unquote(value[0]), value.start(), value.end())
-        i += 2
-    if stack:
-        raise ValueError("unbalanced VDF opening brace")
-    return values, blocks, starts
-
-
 def vdf_set(text, path, value):
     values, blocks, _ = vdf_entries(text)
     key = tuple(part.lower() for part in path)
     if key in values:
-        _, start, end = values[key]
+        _, _, start, end = values[key]
         return text[:start] + vdf_quote(value) + text[end:]
     # Add only missing containers, inside the deepest existing ancestor.
     depth = len(key) - 1
@@ -143,7 +88,7 @@ def mappings(text):
     values, _, _ = vdf_entries(text)
     parent = tuple(part.lower() for part in MAPPING)
     found = {}
-    for path, (value, _, _) in values.items():
+    for path, (value, _, _, _) in values.items():
         if len(path) == len(parent) + 2 and path[:len(parent)] == parent:
             found.setdefault(path[-2], {})[path[-1]] = value
     return found
@@ -251,13 +196,29 @@ def profile_dxmt():
     return {appid for appid, profile in profiles["games"].items() if profile.get("gfx") == "dxmt"}
 
 
+def dxmt_tool(steam):
+    """The tool DXMT games go to now, or None (they stay on Steam's default tool)."""
+    builder = Path(__file__).with_name("steam-dxmt-tool")
+    for variant, name in TOOLS:
+        if subprocess.run([sys.executable, str(builder), "--check", variant]).returncode == 0:
+            return name
+    payload = Path(os.environ.get("STEAMAC_DXMT_DIR") or "/usr/lib/steamac/dxmt")
+    if (payload / "x86_64-unix/winemetal.so").is_file() and not (steam / "steamapps/common" / BOOTSTRAP_DIR / "proton").is_file():
+        return BOOTSTRAP
+    return None
+
+
 def main(mode):
     steam = Path(os.environ.get("STEAMAC_STEAM_ROOT") or Path.home() / ".local/share/Steam")
     state_dir = Path(os.environ.get("STEAMAC_GFX_STATE")
                      or Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "steamac/gfx-path")
     config = steam / "config/config.vdf"
     marker = state_dir / "compat-default.json"
-    mapped = set(json.loads(marker.read_text()).get("mapped", [])) if marker.exists() else set()
+    previous = json.loads(marker.read_text()) if marker.exists() else {}
+    mapped = set(previous.get("mapped", []))
+    previous_mapping = {**OURS, "name": previous.get("tool", BOOTSTRAP)}
+    tool = dxmt_tool(steam) if mode == "dxmt" else None
+    desired = {**OURS, "name": tool}
     if not config.exists():
         if mode == "dxmt":
             log("no " + str(config) + " yet; games are mapped at the next start")
@@ -266,28 +227,33 @@ def main(mode):
     current = mappings(text)
     # Entries changed in Steam since we wrote them belong to the user now.
     for appid in sorted(mapped):
-        if current.get(appid) != OURS:
+        if current.get(appid) != previous_mapping:
             log("compatibility tool of " + appid + " changed in Steam; leaving it")
             mapped.discard(appid)
 
-    wanted = windows_games(steam) & profile_dxmt() if mode == "dxmt" else set()
+    if mode == "dxmt" and tool is None:
+        log("no DXMT compatibility tool available; DXMT games stay on Steam's default tool")
+    wanted = windows_games(steam) & profile_dxmt() if tool else set()
     removed = sorted(mapped - wanted)
     for appid in removed:
         text = set_mapping(text, appid, None)
         mapped.remove(appid)
     if removed:
         log("Steam's own compatibility tool again for " + " ".join(removed))
+    migrated = sorted(mapped & wanted) if previous_mapping != desired else []
+    for appid in migrated:
+        text = set_mapping(text, appid, desired)
     added = sorted(wanted - set(current))
     for appid in added:
-        text = set_mapping(text, appid, OURS)
+        text = set_mapping(text, appid, desired)
         mapped.add(appid)
-    if added:
-        log(TOOL + " for " + " ".join(added))
-    changed = added + removed
+    if added or migrated:
+        log(tool + " for " + " ".join(added + migrated))
+    changed = added + removed + migrated
     if changed:
         atomic_write(config, text)
     if mapped:
-        atomic_write(marker, json.dumps({"mapped": sorted(mapped)}) + "\n")
+        atomic_write(marker, json.dumps({"mapped": sorted(mapped), "tool": tool}) + "\n")
     elif marker.exists():
         marker.unlink()
 

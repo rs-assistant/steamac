@@ -14,7 +14,9 @@
 //   pipe-threads  the same from worker threads (synchronous on per-thread rings, as DXVK's
 //                 compiler threads do), several rounds of short-lived threads
 //   pipe-flags    FAIL_ON_PIPELINE_COMPILE_REQUIRED and EARLY_RETURN_ON_FAILURE
-//   pipe-cache    failing pipelines with a VkPipelineCache, cache data read back
+//   pipe-cache    failing pipelines with a VkPipelineCache, cache data read back, then given
+//                 back as initial data, as read and with its entries overwritten by 0xff bytes
+//                 (the host ignores initial data: "ignoring N bytes of guest initial data")
 //   mem-export    a 4 KiB dma_buf-exportable allocation on every memory type (mangoapp's
 //                 overlay buffer), freed again
 //   mem-huge      allocations the host cannot satisfy (async), with and without export, freed
@@ -529,6 +531,42 @@ static void test_pipe_cache(void)
     size_t size = 0;
     VkResult r = vkGetPipelineCacheData(dev, cache, &size, NULL);
     printf("  cache data: %d, %zu bytes\n", r, size);
+    // Initial data is guest bytes the host driver would parse as its own: patch 0027 creates
+    // every cache empty. With entries of 0xff bytes MoltenVK resized a string to 2^64-1 bytes
+    // and the VM process aborted (std::length_error); smaller crafted lengths are zero-filled.
+    unsigned char *data = size > sizeof(uint32_t) ? malloc(size) : NULL;
+    if (data && vkGetPipelineCacheData(dev, cache, &size, data) == VK_SUCCESS) {
+        // the Venus header, the driver's header (32 bytes for MoltenVK and Mesa drivers) and
+        // the first entry type (MoltenVK) or entry count (Mesa) stay intact
+        uint32_t venus_header;
+        memcpy(&venus_header, data, sizeof(venus_header));
+        const size_t keep = (size_t)venus_header + 32 + sizeof(uint32_t);
+        for (int damaged = 0; damaged < 2; damaged++) {
+            if (damaged) {
+                if (size <= keep)
+                    break;
+                memset(data + keep, 0xff, size - keep);
+            }
+            VkPipelineCacheCreateInfo ici = {
+                .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+                .initialDataSize = size,
+                .pInitialData = data,
+            };
+            VkPipelineCache loaded;
+            CHECK(vkCreatePipelineCache(dev, &ici, NULL, &loaded));
+            const bool ok[1] = { false };
+            VkPipeline lg = VK_NULL_HANDLE, lc = VK_NULL_HANDLE;
+            VkResult gr = create_gfx(loaded, 1, ok, 0, &lg);
+            VkResult cr = create_compute(loaded, 1, ok, 0, &lc);
+            printf("  %s initial data (%zu bytes): graphics %d, compute %d\n",
+                   damaged ? "0xff entries" : "read-back", size, gr, cr);
+            use_pipelines(1, &lg, 1, &lc);
+            destroy_pipelines(1, &lg);
+            destroy_pipelines(1, &lc);
+            vkDestroyPipelineCache(dev, loaded, NULL);
+        }
+    }
+    free(data);
     destroy_pipelines(2, g);
     destroy_pipelines(2, c);
     vkDestroyPipelineCache(dev, cache, NULL);

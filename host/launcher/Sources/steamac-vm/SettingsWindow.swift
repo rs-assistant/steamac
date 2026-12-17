@@ -3,6 +3,7 @@ import Combine
 import CoreAudio
 import GameController
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// What the Settings window needs from the running VM process (all optional: --selftest-settings
 /// and the first-run sheet have no VM).
@@ -45,10 +46,72 @@ final class SettingsContext: ObservableObject {
     }
 }
 
+/// Compaction runs while SteamOS is alive. Never enter an AppKit modal loop here: progress
+/// heartbeats and StallMonitor polling both arrive on the main dispatch queue (STEAMAC-8).
+final class DiskCompactAlert: NSObject {
+    private static var standalone: [DiskCompactAlert] = []
+    private let alert: NSAlert
+    private let completion: (NSApplication.ModalResponse) -> Void
+
+    private init(_ alert: NSAlert, completion: @escaping (NSApplication.ModalResponse) -> Void) {
+        self.alert = alert
+        self.completion = completion
+    }
+
+    static func present(_ alert: NSAlert, for parent: NSWindow?,
+                        completion: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
+        let presenter = DiskCompactAlert(alert, completion: completion)
+        if let parent, parent.isVisible {
+            alert.beginSheetModal(for: parent) { response in
+                presenter.alert.window.orderOut(nil)
+                presenter.completion(response)
+            }
+        } else {
+            // Match SuspendController's non-modal quit prompt when Settings was closed while
+            // fstrim was running. Retain the presenter until its button dismisses the window.
+            standalone.append(presenter)
+            for button in alert.buttons {
+                button.target = presenter
+                button.action = #selector(buttonClicked)
+            }
+            alert.layout()
+            (alert.window as? NSPanel)?.hidesOnDeactivate = false
+            alert.window.center()
+            alert.window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    @objc private func buttonClicked(_ sender: NSButton) {
+        guard let index = alert.buttons.firstIndex(of: sender) else { return }
+        alert.window.orderOut(nil)
+        Self.standalone.removeAll { $0 === self }
+        completion(NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + index))
+    }
+
+    static func result(_ result: Result<DiskCompact.Outcome, OptionError>) -> NSAlert {
+        let done = NSAlert()
+        done.addButton(withTitle: String(localized: "OK"))
+        switch result {
+        case .success(let o):
+            done.messageText = String(localized: "Disk space reclaimed")
+            let reclaimed = o.reclaimed
+            if reclaimed > 1 << 20 {
+                done.informativeText = String(localized: "Allocated size went from \(DiskCompact.gb(o.beforeAllocated)) to \(DiskCompact.gb(o.afterAllocated)) (about \(DiskCompact.gb(UInt64(reclaimed))) less). APFS clones and snapshots may retain this space on the Mac.")
+            } else {
+                done.informativeText = String(localized: "SteamOS trimmed free blocks. Allocated size is still about \(DiskCompact.gb(o.afterAllocated)); little or nothing changed this time. The image may already be compact.")
+            }
+        case .failure(let error):
+            done.messageText = String(localized: "Could not reclaim disk space")
+            done.informativeText = error.localizedDescription
+        }
+        return done
+    }
+}
+
 /// App menu "FX Steam Launcher → Settings…" (Cmd+,): toolbar-style tabs, one SwiftUI form each.
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     enum Tab: Int, CaseIterable {
-        case general, display, mouse, controller, sound, streaming, games, advanced
+        case general, display, mouse, controller, sound, streaming, games, shaders, advanced
 
         var name: String {
             switch self {
@@ -59,6 +122,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             case .sound: return "sound"
             case .streaming: return "streaming"
             case .games: return "games"
+            case .shaders: return "shaders"
             case .advanced: return "advanced"
             }
         }
@@ -72,6 +136,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             case .sound: return String(localized: "Sound")
             case .streaming: return String(localized: "Streaming")
             case .games: return String(localized: "Games", comment: "Settings tab: game statistics")
+            case .shaders: return String(localized: "Shaders", comment: "Settings tab: shader compilation and cache")
             case .advanced: return String(localized: "Advanced")
             }
         }
@@ -85,6 +150,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             case .sound: return "speaker.wave.2"
             case .streaming: return "antenna.radiowaves.left.and.right"
             case .games: return "chart.bar.xaxis"
+            case .shaders: return "square.stack.3d.up"
             case .advanced: return "slider.horizontal.3"
             }
         }
@@ -99,12 +165,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             case .sound: return 440
             case .streaming: return 560
             case .games: return 620
+            case .shaders: return 780
             case .advanced: return 720
             }
         }
     }
 
-    static let width: CGFloat = 600
+    /// Nine tabs with their Russian titles ("Дополнительно") fit the toolbar without its overflow menu
+    static let width: CGFloat = 690
     let window: NSWindow
     private let tabs: SettingsTabController
     let context: SettingsContext
@@ -212,6 +280,7 @@ private struct SettingsTabRoot: View {
                 case .sound: SoundTab()
                 case .streaming: StreamingTab()
                 case .games: GamesTab()
+                case .shaders: ShadersTab()
                 case .advanced: AdvancedTab()
                 }
             }
@@ -636,10 +705,10 @@ private struct DisplayTab: View {
                     HStack {
                         Text("Custom size")
                         Spacer()
-                        TextField("W", value: intBinding($settings.windowWidth, 800...4094), format: .number.grouping(.never))
+                        TextField("W", value: intBinding($settings.windowWidth, 800...8192), format: .number.grouping(.never))
                             .frame(width: 64).multilineTextAlignment(.trailing)
                         Text(verbatim: "×")
-                        TextField("H", value: intBinding($settings.windowHeight, 500...4094), format: .number.grouping(.never))
+                        TextField("H", value: intBinding($settings.windowHeight, 500...8192), format: .number.grouping(.never))
                             .frame(width: 64).multilineTextAlignment(.trailing)
                         Text("pt")
                     }
@@ -654,13 +723,12 @@ private struct DisplayTab: View {
             }
             Section {
                 Toggle(isOn: Binding(get: { settings.metalHUD }, set: { on in
-                    guard !on || MetalHUD.confirmEnable(current: settings.metalHUD, nextDriver: settings.vulkanDriver) else { return }
+                    guard !on || settings.metalHUD || MetalHUD.confirmEnable() else { return }
                     settings.metalHUD = on
                 })) {
                     Label2(title: "Metal Performance HUD",
                            detail: String(localized: "Apple's frame-rate overlay in the top-right corner of the window: FPS, frame interval, GPU time, memory (Ctrl+Cmd+P, View menu).")
-                               + " " + MetalHUD.restartNote
-                               + (MetalHUD.driver == .kosmickrisp || settings.vulkanDriver == .kosmickrisp ? " " + MetalHUD.kosmicKrispNote : ""),
+                               + " " + MetalHUD.restartNote + " " + MetalHUD.crashWarning,
                            now: false, key: .metalHUD)
                 }
                 Toggle(isOn: $settings.superResolution) {
@@ -1067,6 +1135,155 @@ private struct SoundTab: View {
     }
 }
 
+// MARK: - Shaders
+
+/// Shader compilation (the card, asynchronous compiles) and the shader store: its size, what it
+/// holds by game and by graphics path, clearing all of it or one game's share.
+private struct ShadersTab: View {
+    @EnvironmentObject var settings: LauncherSettings
+    @State private var stats = ShaderStore.Stats()
+    @State private var apps: [(app: Int, usage: ShaderStore.Usage)] = []
+    @State private var paths: [(namespace: String, usage: ShaderStore.Usage)] = []
+    @State private var confirmClear = false
+    @State private var clearApp: Int?
+
+    private func refresh() {
+        let (s, a, p) = (ShaderStore.stats(), ShaderStore.usageByApp(), ShaderStore.usageByNamespace())
+        stats = s; apps = a; paths = p
+    }
+
+    private func gameTitle(_ app: Int) -> String {
+        app == 0 ? String(localized: "Steam and SteamOS")
+            : settings.gameName(app) ?? String(localized: "App \(app)")
+    }
+
+    private func pathTitle(_ namespace: String) -> String {
+        switch namespace {
+        case "kk-msl": return String(localized: "KosmicKrisp: translated shaders (MSL)")
+        case "kk-mtl4": return String(localized: "KosmicKrisp: compiled Metal pipelines")
+        case "dxmt": return "DXMT"
+        case "mvk-msl": return "MoltenVK"
+        default: return namespace
+        }
+    }
+
+    private func share(_ usage: ShaderStore.Usage) -> some View {
+        HStack(spacing: 8) {
+            ProgressView(value: Double(usage.bytes), total: Double(max(stats.bytes, 1)))
+                .frame(width: 90)
+            Text(verbatim: ShaderStore.displaySize(usage.bytes))
+                .monospacedDigit().foregroundStyle(.secondary).frame(minWidth: 64, alignment: .trailing)
+        }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle(isOn: $settings.showShaderCompiles) {
+                    Label2(title: "Show indicator while shaders compile",
+                           detail: String(localized: "\"Compiling shaders…\" card in the upper left with its progress (compiled/total, %), while the KosmicKrisp driver compiles new shaders (first runs, new areas)."),
+                           now: true)
+                }
+                Toggle(isOn: $settings.shaderCompilesBackground) {
+                    Label2(title: "Include background pre-compilation",
+                           detail: String(localized: "The card also counts shaders compiled ahead of time: Steam's shader pre-caching for installed games, and windows not on screen. Off: only shaders the screen is waiting for."),
+                           now: true)
+                }
+                .disabled(!settings.showShaderCompiles)
+                Toggle(isOn: $settings.asyncShaderCompile) {
+                    Label2(title: "Compile shaders without stopping the game",
+                           detail: String(localized: "With KosmicKrisp, a draw whose shader is still compiling is left out of that frame instead of SteamOS waiting for it: no freezes, but an object or effect can be missing for a moment. Off: every draw waits, and a game's first run freezes while it compiles."),
+                           now: false, key: .asyncShaderCompile)
+                }
+            }
+            Section {
+                Picker(selection: $settings.shaderCacheGiB) {
+                    ForEach(ShaderStore.budgetChoices, id: \.self) { gb in Text("\(gb) GB").tag(gb) }
+                } label: {
+                    Label2(title: "Shader cache size",
+                           detail: String(localized: "Shaders every game and graphics path compiled, kept between starts so a game does not compile them again. When it is full, the ones used least recently go first."),
+                           now: true, key: .shaderCacheGiB)
+                }
+                if ShaderStore.isOpen {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: Double(min(stats.bytes, stats.budget)), total: Double(max(stats.budget, 1)))
+                        Text(verbatim: String(localized: "\(ShaderStore.displaySize(stats.bytes)) of \(ShaderStore.displaySize(stats.budget)) used by \(stats.entries) shaders"))
+                            .font(.callout).foregroundStyle(.secondary)
+                        Text(verbatim: String(localized: "This session: \(stats.hits) found in the cache, \(stats.misses) not, \(stats.evicted) removed to make room"))
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
+                } else {
+                    Text("The shader cache opens with SteamOS.").font(.callout).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("Cache")
+            }
+            if !apps.isEmpty {
+                Section {
+                    ForEach(apps, id: \.app) { row in
+                        HStack {
+                            Text(verbatim: gameTitle(row.app)).lineLimit(1).truncationMode(.tail)
+                            Spacer()
+                            share(row.usage)
+                            Button("Clear") { clearApp = row.app }
+                        }
+                    }
+                } header: {
+                    Text("By game")
+                } footer: {
+                    Text("A shader belongs to the game that used it last.").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if !paths.isEmpty {
+                Section {
+                    ForEach(paths, id: \.namespace) { row in
+                        HStack {
+                            Text(verbatim: pathTitle(row.namespace))
+                            Spacer()
+                            share(row.usage)
+                        }
+                    }
+                } header: {
+                    Text("By graphics path")
+                }
+            }
+            Section {
+                HStack {
+                    Spacer()
+                    Button("Clear Shader Cache…", role: .destructive) { confirmClear = true }
+                        .disabled(!ShaderStore.isOpen || stats.entries == 0)
+                }
+            }
+        }
+        .task {
+            // While the tab is open: a game compiling and the store evicting change it
+            while !Task.isCancelled {
+                refresh()
+                try? await Task.sleep(for: .seconds(3))
+            }
+        }
+        .onChange(of: settings.shaderCacheGiB) {
+            ShaderStore.setBudget(gib: settings.shaderCacheGiB)
+            refresh()
+        }
+        .confirmationDialog("Clear the shader cache?", isPresented: $confirmClear) {
+            Button("Clear", role: .destructive) { ShaderStore.clear(); refresh() }
+        } message: {
+            Text("Games compile their shaders again when they need them.")
+        }
+        .confirmationDialog(Text(verbatim: String(localized: "Clear the shaders of \(clearApp.map(gameTitle) ?? "")?")),
+                            isPresented: Binding(get: { clearApp != nil }, set: { if !$0 { clearApp = nil } })) {
+            Button("Clear", role: .destructive) {
+                if let app = clearApp { ShaderStore.clear(app: app) }
+                clearApp = nil
+                refresh()
+            }
+        } message: {
+            Text("It compiles them again when it needs them.")
+        }
+    }
+}
+
 // MARK: - Advanced
 
 private struct AdvancedTab: View {
@@ -1242,7 +1459,7 @@ private struct AdvancedTab: View {
             }
             Section {
                 VStack(alignment: .leading, spacing: 6) {
-                    Label2(title: "Disk image", detail: String(localized: "SteamOS raw GPT disk, used in place (never copied). If Steam reports not enough space, Grow Disk… adds room for games without recreating it. After uninstalling games, Reclaim Disk Space… can reduce the image's allocated size only on APFS (capacity stays the same). Clones and snapshots may retain space on the Mac. Free space on the Mac does not automatically increase SteamOS's capacity."),
+                    Label2(title: "Disk image", detail: String(localized: "SteamOS raw GPT disk, used in place (never copied). If Steam reports not enough space, Grow Disk… adds room for games without recreating it. Shrink Disk… lowers home capacity when used space fits (one-shot boot to shrink ext4, then GPT/truncate). After uninstalling games, Reclaim Disk Space… can reduce the image's allocated size only on APFS (capacity stays the same). Clones and snapshots may retain space on the Mac. Free space on the Mac does not automatically increase SteamOS's capacity."),
                            now: false, key: .diskImage)
                     HStack {
                         Text(verbatim: diskStatus.0)
@@ -1254,6 +1471,7 @@ private struct AdvancedTab: View {
                         Spacer()
                         Button("Create New Disk…") { CreateDiskWindowController.show(settings: settings) }
                         Button("Grow Disk…") { growDisk() }.disabled(nextDisk == nil)
+                        Button("Shrink Disk…") { shrinkDisk() }.disabled(nextDisk == nil)
                         Button("Use Existing Disk…") { chooseDisk() }
                         Button("Use Default") { settings.diskImage = "" }.disabled(settings.diskImage.isEmpty)
                     }
@@ -1360,6 +1578,49 @@ private struct AdvancedTab: View {
                 }
             }
             Section {
+                if !GPTK.isIncluded {
+                    // Default builds leave GPTK out (manual/building.md): nothing to turn on.
+                    Toggle(isOn: .constant(false)) {
+                        HStack(spacing: 6) {
+                            Text("Allow GPTK (D3D11 and D3D12)")
+                            ExperimentalBadge()
+                        }
+                    }
+                    .disabled(true)
+                    Text(verbatim: GPTK.notIncludedDetail)
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Toggle(isOn: Binding(get: { settings.gptk }, set: { enabled in
+                        if enabled && !GPTK.validFramework(settings.gptkFramework) {
+                            chooseGPTK()
+                        } else {
+                            settings.gptk = enabled
+                        }
+                    })) {
+                        Label2(title: "Allow GPTK (D3D11 and D3D12)",
+                               detail: String(localized: "Requires Rosetta and your own D3DMetal.framework from Apple. After restarting the VM, select SteamMac D3DMetal in the game’s Steam compatibility settings. Only enable this for a trusted VM: games send graphics commands to a process on your Mac."),
+                               now: false, key: .gptk, experimental: true)
+                    }
+                    if settings.gptk {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text(verbatim: (settings.gptkFramework as NSString).abbreviatingWithTildeInPath)
+                                    .font(.callout).foregroundStyle(.secondary)
+                                    .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                                Spacer()
+                                Button("Choose Framework…") { chooseGPTK() }
+                            }
+                            if let reason = GPTK(framework: settings.gptkFramework).unavailableReason {
+                                Text("GPTK will stay off. \(reason)").font(.caption).foregroundStyle(.red)
+                            } else {
+                                Text("Requires Proton 11.0 (ARM64). GPTK uses a separate prefix. Back up local saves before switching.")
+                                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+                }
+            }
+            Section {
                 HStack {
                     Spacer()
                     Button("Reset All Settings…", role: .destructive) { confirmReset = true }
@@ -1416,13 +1677,66 @@ private struct AdvancedTab: View {
         }
     }
 
+    private func shrinkDisk() {
+        guard let path = nextDisk else { return }
+        do {
+            let table = try GPT.read(path: path)
+            guard let home = table.entries.last, home.name == "home" else { throw OptionError("not a SteamOS disk", localized: String(localized: "not a SteamOS disk")) }
+            let current = Double(home.sectors * 512) / Double(1 << 30)
+            let alert = NSAlert()
+            alert.messageText = String(localized: "Shrink SteamOS Disk")
+            let running = context.diskPath == path && context.restart != nil
+            let capacity = String(format: "%.1f", current)
+            alert.informativeText = String(localized: "Games currently have \(capacity) GiB of capacity. Enter a smaller home size in GiB (at least 8). Shrink refuses when the data already on /home would not fit. This rewrites the disk image; keep a backup if the games matter.")
+                + " " + (running
+                   ? String(localized: "SteamOS will shut down, run a one-shot boot to shrink the filesystem if needed, then truncate the image and restart.")
+                   : String(localized: "SteamOS must be stopped. A one-shot boot shrinks the filesystem when needed, then the image is truncated."))
+            let field = NSTextField(string: String(max(8, Int(floor(current)) - 64)))
+            field.frame = NSRect(x: 0, y: 0, width: 180, height: 24)
+            alert.accessoryView = field
+            alert.addButton(withTitle: running ? String(localized: "Shrink and Restart") : String(localized: "Shrink Disk"))
+            alert.addButton(withTitle: String(localized: "Cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard let size = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                throw OptionError("enter a whole number of GiB", localized: String(localized: "enter a whole number of GiB"))
+            }
+            let request = try DiskShrinker.request(path: path, homeGiB: size)
+            if running, let runDir = Supervisor.runDir {
+                // The running VM holds the disk, whether or not the ext4 already fits: only the request
+                // is queued; the launcher writes the journal once the VM has stopped (as Grow does).
+                try DiskShrinker.queue(request, runDir: runDir)
+                context.restart?()
+                return
+            }
+            switch try DiskShrinker.apply(request) {
+            case .completed:
+                let done = NSAlert()
+                done.messageText = String(localized: "SteamOS disk shrunk")
+                done.informativeText = String(localized: "Home capacity is now \(size) GiB.")
+                done.runModal()
+            case .guestPass, .idle:
+                let next = NSAlert()
+                next.messageText = String(localized: "Shrink boot queued")
+                next.informativeText = String(localized: "Start SteamOS. It will shrink the filesystem in a one-shot boot and power off, then the launcher finishes the partition table. If anything interrupts it, the next start continues.")
+                next.runModal()
+            }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = String(localized: "SteamOS disk could not be shrunk")
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+    }
+
     private func reclaimDiskSpace() {
         guard let compact = context.compactDisk, let path = context.diskPath, path == nextDisk else { return }
+        let parent = NSApp.keyWindow
         if let error = DiskCompact.filesystemError(path) {
             let alert = NSAlert()
             alert.messageText = String(localized: "Could not reclaim disk space")
             alert.informativeText = error.localizedDescription
-            alert.runModal()
+            alert.addButton(withTitle: String(localized: "OK"))
+            DiskCompactAlert.present(alert, for: parent)
             return
         }
         let before = DiskCompact.allocatedBytes(path).map(DiskCompact.gb) ?? "?"
@@ -1431,36 +1745,23 @@ private struct AdvancedTab: View {
         confirm.informativeText = String(localized: "Trim free blocks inside SteamOS to reduce the sparse disk image's allocated size. Games and saves are not deleted. Capacity stays the same. This works only when the image is on APFS; clones and snapshots may retain space on the Mac. Currently \(before) allocated. This can take several minutes.")
         confirm.addButton(withTitle: String(localized: "Reclaim"))
         confirm.addButton(withTitle: String(localized: "Cancel"))
-        guard confirm.runModal() == .alertFirstButtonReturn else { return }
-        let parent = NSApp.keyWindow
-        let waiting = NSAlert()
-        waiting.messageText = String(localized: "Reclaiming disk space…")
-        waiting.informativeText = String(localized: "SteamOS is trimming free blocks. Keep SteamOS running until this finishes.")
-        if let parent {
-            // Non-blocking: the sheet stays until the guest replies (or times out).
-            waiting.beginSheetModal(for: parent) { _ in }
-        }
-        compact.request(path: path) { result in
+        DiskCompactAlert.present(confirm, for: parent) { response in
+            guard response == .alertFirstButtonReturn else { return }
+            let waiting = NSAlert()
+            waiting.messageText = String(localized: "Reclaiming disk space…")
+            waiting.informativeText = String(localized: "SteamOS is trimming free blocks. Keep SteamOS running until this finishes.")
             if let parent {
-                let sheet = waiting.window
-                parent.endSheet(sheet)
-                sheet.orderOut(nil)
+                // Non-blocking: the sheet stays until the guest replies (or times out).
+                waiting.beginSheetModal(for: parent) { _ in }
             }
-            let done = NSAlert()
-            switch result {
-            case .success(let o):
-                done.messageText = String(localized: "Disk space reclaimed")
-                let reclaimed = o.reclaimed
-                if reclaimed > 1 << 20 {
-                    done.informativeText = String(localized: "Allocated size went from \(DiskCompact.gb(o.beforeAllocated)) to \(DiskCompact.gb(o.afterAllocated)) (about \(DiskCompact.gb(UInt64(reclaimed))) less). APFS clones and snapshots may retain this space on the Mac.")
-                } else {
-                    done.informativeText = String(localized: "SteamOS trimmed free blocks. Allocated size is still about \(DiskCompact.gb(o.afterAllocated)); little or nothing changed this time. The image may already be compact.")
+            compact.request(path: path) { result in
+                if let parent {
+                    let sheet = waiting.window
+                    parent.endSheet(sheet)
+                    sheet.orderOut(nil)
                 }
-            case .failure(let error):
-                done.messageText = String(localized: "Could not reclaim disk space")
-                done.informativeText = error.localizedDescription
+                DiskCompactAlert.present(DiskCompactAlert.result(result), for: parent)
             }
-            done.runModal()
         }
     }
 
@@ -1493,6 +1794,24 @@ private struct AdvancedTab: View {
             return
         }
         settings.sharedFolder = url.path
+    }
+
+    private func chooseGPTK() {
+        let panel = NSOpenPanel()
+        panel.title = String(localized: "Choose D3DMetal.framework")
+        panel.allowedContentTypes = [.framework]
+        if !settings.gptkFramework.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: settings.gptkFramework).deletingLastPathComponent()
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard GPTK.validFramework(url.path) else {
+            let alert = NSAlert()
+            alert.messageText = String(localized: "Choose a complete D3DMetal.framework from Apple’s Game Porting Toolkit.")
+            alert.runModal()
+            return
+        }
+        settings.gptkFramework = url.path
+        settings.gptk = true
     }
 
     private func chooseWmtrLibrary() {

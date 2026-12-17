@@ -4,16 +4,19 @@
 #   mesa-x86      guest/mesa/build.sh fetch x86                          (x86_64 Linux, native amd64)
 #   mesa-verify   rootfs (Valve's signed bundle), guest/mesa/build.sh verify    (x86_64 Linux)
 #   guest         initramfs, layer                                       (arm64 Linux)
-#   app           host stack + launcher, then bundle.sh: work/out/FX Steam Launcher.app (macOS 26)
+#   app           host stack + shader store + launcher, then bundle.sh: work/out/FX Steam Launcher.app (macOS 26)
 # Build receipts (scripts/guest-artifacts.py) travel with the artifacts as tar files (permissions
 # are part of the receipts); bundle.sh checks them against this checkout before it seals the app.
 # The Mesa jobs also hand over what verify.sh and manifest.sh read from work/build/mesa-venus
 # (the vkprobe/fault-report test programs, package and toolchain lists).
 #
 # Differences from a local build:
-# - The app job has no Docker. licenses.sh asks Docker four questions about the builder and Rust
-#   images; the guest job records the answers from the real images and a stand-in `docker` on the
-#   app job returns exactly those (anything else fails).
+# - The app job has no Docker. licenses.sh needs none: it reads the BusyBox package version and
+#   copyright and the guest Rust version from the files the initramfs and layer steps write next
+#   to their images (packed by the guest job).
+# - Like a default ./build.sh, no GPTK: no Neptune payload in the layer, no Intel worker or
+#   D3DMetal adapter in the app (STEAMAC_GPTK=1 opts in locally; Neptune's build needs Docker on
+#   the Mac, which these runners lack).
 # - The runner's paravirtual GPU fails KosmicKrisp's probe, so the app ships MoltenVK only.
 # - Nothing here boots SteamOS (no nested virtualization).
 # The rootfs step downloads ~4.4 GB from Valve's CDN on every run, so this runs on demand and on
@@ -28,6 +31,7 @@ on:
       - guest/**
       - host/**
       - scripts/**
+      - docker/**
       - build.sh
       - .github/workflows/app-build.yml
 
@@ -166,7 +170,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830   # v4.3.0
         with:
           path: ${{ runner.temp }}/builder-image.tar
-          key: builder-${{ hashFiles('scripts/builder/**', 'scripts/config.env') }}
+          key: builder-${{ hashFiles('docker/**', 'scripts/config.env') }}
       - name: Builder image (cached, or built with retries for snapshot.debian.org)
         run: |
           set -euo pipefail
@@ -225,7 +229,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830   # v4.3.0
         with:
           path: ${{ runner.temp }}/builder-image.tar
-          key: builder-${{ hashFiles('scripts/builder/**', 'scripts/config.env') }}
+          key: builder-${{ hashFiles('docker/**', 'scripts/config.env') }}
       - name: Builder image (cached, or built with retries for snapshot.debian.org)
         run: |
           set -euo pipefail
@@ -243,25 +247,19 @@ jobs:
           set -euo pipefail
           scripts/build-image.sh initramfs layer
           df -h /
-      - name: Answers for the app job's licenses.sh (from the real images)
-        run: |
-          set -euo pipefail
-          . scripts/config.env
-          f=work/ci-docker-answers
-          mkdir -p "$f"
-          docker run --rm --platform linux/arm64 "$RUST_IMAGE" rustc --version > "$f/rustc-version"
-          docker image inspect -f '{{.Id}}' "$BUILDER_IMAGE" > "$f/builder-id"
-          docker run --rm --platform linux/arm64 "$BUILDER_IMAGE" dpkg-query -W -f='${Version}' busybox-static > "$f/busybox-version"
-          docker run --rm --platform linux/arm64 "$BUILDER_IMAGE" cat /usr/share/doc/busybox-static/copyright > "$f/busybox-copyright"
-          head -c 200 "$f"/rustc-version "$f"/builder-id "$f"/busybox-version
       - name: Pack
+        # Every output scripts/guest-artifacts.py binds (initramfs: image + BusyBox version/copyright;
+        # layer: image + guest rustc version; the Mesa tree and receipts the layer receipt checks),
+        # plus what licenses.sh reads on the Mac (cargo home, source tarballs).
         run: |
           set -euo pipefail
           sudo tar -C "$GITHUB_WORKSPACE" -cf "$RUNNER_TEMP/guest.tar" \
-            work/out/initramfs.cpio.gz work/out/steamac-layer.img work/out/mesa-venus \
+            work/out/initramfs.cpio.gz work/out/initramfs.cpio.gz.busybox-version \
+            work/out/initramfs.cpio.gz.busybox-copyright \
+            work/out/steamac-layer.img work/out/steamac-layer.img.rustc-version work/out/mesa-venus \
             work/out/initramfs.cpio.gz.inputs.json work/out/steamac-layer.img.inputs.json \
             work/out/mesa-venus.inputs.json work/out/mesa-aarch64.inputs.json work/out/mesa-x86.inputs.json \
-            work/cache/cargo-home work/ci-docker-answers \
+            work/cache/cargo-home \
             work/cache/dosfstools/*/*.tar.* work/cache/e2fsprogs/*/*.tar.* work/cache/btrfs-progs/*/*.tar.*
           ls -l "$RUNNER_TEMP/guest.tar"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
@@ -272,7 +270,9 @@ jobs:
 
   app:
     needs: [kernel, guest]
-    runs-on: macos-26
+    # Temporarily macos-15: no macos-26 arm64 runner was acquired on 2026-12-16 (capacity).
+    # Switch back to macos-26 once those are available again.
+    runs-on: macos-15
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd   # v5.0.1
@@ -282,7 +282,9 @@ jobs:
       - name: Toolchain
         run: |
           sw_vers
-          xcode=$(ls -d /Applications/Xcode_26*.app | grep -vi beta | sort -V | tail -1)   # newest release Xcode 26
+          ls -d /Applications/Xcode*.app
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -1)   # newest release Xcode 26
+          [ -n "$xcode" ] || { echo "no release Xcode 26 on this runner (bundle.sh's actool needs it)" >&2; exit 1; }
           sudo xcode-select -s "$xcode"
           xcodebuild -version
           export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
@@ -315,6 +317,8 @@ jobs:
         run: host/virglrenderer/build.sh
       - name: libkrun
         run: host/libkrun/build.sh
+      - name: Shader store
+        run: host/shader-store/build.sh
 
       - name: Guest artifacts from the Linux jobs
         env:
@@ -326,35 +330,9 @@ jobs:
             tar -C "$GITHUB_WORKSPACE" -xf "$RUNNER_TEMP/$a/$a.tar"
             rm -rf "$RUNNER_TEMP/$a"
           done
-          # The busybox copyright under the name licenses.sh derives from the builder image id.
-          id=$(cat work/ci-docker-answers/builder-id); id=${id#*:}
-          mkdir -p work/cache/licenses
-          cp work/ci-docker-answers/busybox-copyright "work/cache/licenses/busybox-${id:0:16}-copyright"
+          test ! -e work/out/neptune-payload   # default build: the layer has no GPTK payload
           python3 scripts/guest-artifacts.py check-release
           echo "guest receipts match this checkout"
-
-      - name: Stand-in docker for licenses.sh
-        run: |
-          set -euo pipefail
-          bin=$RUNNER_TEMP/docker-answers
-          mkdir -p "$bin"
-          cat > "$bin/docker" <<'EOF'
-          #!/bin/bash
-          # Answers the four Docker queries of host/launcher/licenses.sh with what the guest job
-          # recorded from the real images; any other invocation fails.
-          set -euo pipefail
-          . "$GITHUB_WORKSPACE/scripts/config.env"
-          a=$GITHUB_WORKSPACE/work/ci-docker-answers
-          case "$*" in
-            "run --rm --platform linux/arm64 $RUST_IMAGE rustc --version") cat "$a/rustc-version" ;;
-            "image inspect -f {{.Id}} $BUILDER_IMAGE") cat "$a/builder-id" ;;
-            "run --rm --platform linux/arm64 $BUILDER_IMAGE dpkg-query -W -f=\${Version} busybox-static") cat "$a/busybox-version" ;;
-            "run --rm --platform linux/arm64 $BUILDER_IMAGE cat /usr/share/doc/busybox-static/copyright") cat "$a/busybox-copyright" ;;
-            *) echo "docker stand-in: unexpected invocation: docker $*" >&2; exit 1 ;;
-          esac
-          EOF
-          chmod 755 "$bin/docker"
-          echo "$bin" >> "$GITHUB_PATH"
 
       - name: Launcher and app bundle (host/launcher/build.sh -> bundle.sh)
         run: |
@@ -369,6 +347,13 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$app"
           codesign -d --entitlements - "$app" 2>&1 | grep -E 'hypervisor|library-validation'
           python3 scripts/guest-artifacts.py check-bundle "$app/Contents/Resources"
+          # GPTK is opt-in (STEAMAC_GPTK=1): a default app has neither of its Intel pieces.
+          test ! -e "$app/Contents/Resources/virgl_render_server"
+          test ! -e "$app/Contents/Frameworks/libd3dmetal-native.dylib"
+          if grep -e '^virglrenderer-Neptune' -e '^d3dmetal-native' -e '^Neptune-guest' \
+              "$app/Contents/Resources/licenses/THIRD-PARTY-NOTICES.txt"; then
+            echo "GPTK notices in a default app" >&2; exit 1
+          fi
           commit=$(/usr/libexec/PlistBuddy -c 'Print :SteamacGitCommit' "$app/Contents/Info.plist")
           test "$commit" = "$(git rev-parse --short=10 HEAD)"
           /usr/libexec/PlistBuddy -c 'Print :SteamacReleaseDefaults' "$app/Contents/Info.plist"

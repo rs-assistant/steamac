@@ -11,7 +11,7 @@ import QuartzCore
 /// Desktop Mode), and both clocks start over after the VM was paused (suspend, guest sleep) or
 /// the Mac slept.
 ///
-/// GPU work = libkrun's krun_gpu_get_activity counters (libkrun patch 0015), sampled every
+/// GPU work = libkrun's krun_gpu_get_activity counters (libkrun patch 0010), sampled every
 /// `tick`: virtio-gpu control-queue commands (SUBMIT_3D, RESOURCE_FLUSH, SET_SCANOUT*, …) and
 /// Venus commands virglrenderer dispatched from its in-process rings (virglrenderer patch 0009).
 /// The idle window starts at the latest of: last GPU work, gate opening (overlay gone, setting
@@ -25,6 +25,9 @@ final class StallMonitor {
 
     static let idleThreshold: TimeInterval = 2
     static let heartbeatTimeout: TimeInterval = 5
+    // Missing two one-second heartbeats on the main queue breaks the observation,
+    // even if the gap itself falls just short of the five-second timeout.
+    private static let maxPollGap: TimeInterval = 2
     static let tick: TimeInterval = 0.25
     static let perfPeriod: TimeInterval = 5
 
@@ -164,7 +167,7 @@ final class StallMonitor {
 
     private func poll() {
         let now = CACurrentMediaTime()
-        if lastPoll > 0 && now - lastPoll > Self.heartbeatTimeout {
+        if lastPoll > 0 && now - lastPoll > Self.maxPollGap {
             heartbeatObservationStarted = now
             log("stall: host polling gap \(String(format: "%.2f", now - lastPoll)) s; observing fresh heartbeat window")
         }
@@ -186,12 +189,12 @@ final class StallMonitor {
 
     /// Show / refresh / hide the indicator for the current state (no GPU work since `lastActivity`).
     private func evaluate(_ now: CFTimeInterval) {
-        let dead = notResponding()
+        let dead = notResponding(at: now)
         // Durations shown and logged are the GPU's whole idle time.
         guard countersAvailable, gateOpen, gameFocused || dead,
               now - max(lastActivity, gateOpenedAt) >= StallMonitor.idleThreshold else {
             if shownSince != nil {
-                let response = (heartbeatAge ?? 0) > Self.heartbeatTimeout
+                let response = (heartbeatAge(at: now) ?? 0) > Self.heartbeatTimeout
                     ? "host observation restarted" : "guest responding again"
                 hide(reason: !enabled ? "setting off" : suppressed ? "overlay"
                      : notRespondingReported && !dead ? response : "game focus lost", now: now)
@@ -210,8 +213,8 @@ final class StallMonitor {
         }
         if !notRespondingReported && dead {
             notRespondingReported = true
-            log("stall: guest not responding (no heartbeat for \(Int(heartbeatAge ?? 0)) s, gpu idle \(Int(now - lastActivity)) s)")
-            onNotResponding?(Diagnostic(idle: now - lastActivity, heartbeatAge: heartbeatAge ?? 0,
+            log("stall: guest not responding (no heartbeat for \(Int(heartbeatAge(at: now) ?? 0)) s, gpu idle \(Int(now - lastActivity)) s)")
+            onNotResponding?(Diagnostic(idle: now - lastActivity, heartbeatAge: heartbeatAge(at: now) ?? 0,
                                        history: diagnosticHistory(now: now),
                                        memoryHistory: VMMemoryDiagnostics.shared.history(),
                                        threadSnapshot: StallThreadDiagnostics.snapshot()))
@@ -242,22 +245,32 @@ final class StallMonitor {
 
     // MARK: wording
 
-    private var heartbeatAge: CFTimeInterval? { lastAlive > 0 ? CACurrentMediaTime() - lastAlive : nil }
+    private func heartbeatAge(at now: CFTimeInterval) -> CFTimeInterval? {
+        lastAlive > 0 ? max(0, now - lastAlive) : nil
+    }
 
-    private func notResponding() -> Bool {
-        let now = CACurrentMediaTime()
-        return (heartbeatAge ?? 0) > Self.heartbeatTimeout
-            && now - heartbeatObservationStarted > Self.heartbeatTimeout
-            && lastPoll > 0 && now - lastPoll <= Self.heartbeatTimeout
+    // One poll uses one timestamp, including after diagnostic persistence or UI work.
+    // Advancing only the heartbeat clock mid-poll turns host paging into a guest hang
+    // (STEAMAC-8 b546e448: last history hb=1.14, report hb=6).
+    static func heartbeatTimedOut(at now: CFTimeInterval, lastAlive: CFTimeInterval,
+                                  observationStarted: CFTimeInterval, lastPoll: CFTimeInterval) -> Bool {
+        lastAlive > 0 && now - lastAlive > heartbeatTimeout
+            && now - observationStarted > heartbeatTimeout
+            && lastPoll > 0 && now - lastPoll <= maxPollGap
+    }
+
+    private func notResponding(at now: CFTimeInterval) -> Bool {
+        Self.heartbeatTimedOut(at: now, lastAlive: lastAlive,
+                              observationStarted: heartbeatObservationStarted, lastPoll: lastPoll)
     }
 
     private func text(now: CFTimeInterval, idle: CFTimeInterval) -> (String, String) {
-        if notResponding() {
+        if notResponding(at: now) {
             return (String(localized: "SteamOS is not responding…"), String(localized: "waiting (\(Int(idle)) s)"))
         }
         let title = String(localized: "Still working — loading or compiling shaders…")
         let cores = String(format: "%.1f", currentCPU())
-        let detail = heartbeatAge.map { $0 <= Self.heartbeatTimeout } == true
+        let detail = heartbeatAge(at: now).map { $0 <= Self.heartbeatTimeout } == true
             ? String(localized: "VM CPU \(cores) cores · guest alive")
             : String(localized: "VM CPU \(cores) cores")
         return (title, detail)
@@ -266,10 +279,10 @@ final class StallMonitor {
     /// For the log: "guest alive, CPU 2.9 cores".
     private func status(_ now: CFTimeInterval, cpu: Double? = nil) -> String {
         let guest: String
-        if let age = heartbeatAge {
+        if let age = heartbeatAge(at: now) {
             if age <= Self.heartbeatTimeout {
                 guest = "guest alive, load \(String(format: "%.2f", guestLoad))"
-            } else if notResponding() {
+            } else if notResponding(at: now) {
                 guest = "guest not responding for \(Int(age)) s"
             } else {
                 guest = "heartbeat delayed \(Int(age)) s, observing after host scheduling gap"
@@ -324,7 +337,7 @@ final class StallMonitor {
         } else {
             windowState = "detached"
         }
-        let reading = Reading(at: now, counters: counters, heartbeatAge: heartbeatAge,
+        let reading = Reading(at: now, counters: counters, heartbeatAge: heartbeatAge(at: now),
                               uptimeMs: guestUptimeMs, load: guestLoad, cpu: Self.cpuSeconds(),
                               pollGap: gap, game: gameFocused, gate: gateOpen,
                               hostActive: NSApp.isActive, hostKey: window?.isKeyWindow ?? false,
@@ -335,7 +348,7 @@ final class StallMonitor {
             readings[nextReading] = reading
         }
         nextReading = (nextReading + 1) % 32
-        CrashReporting.updateGPUHistory(diagnosticHistory(now: now) + "\n" + VMMemoryDiagnostics.shared.history())
+        CrashReporting.updateGPUHistory(at: now, diagnosticHistory(now: now) + "\n" + VMMemoryDiagnostics.shared.history())
     }
 
     // Unlabelled neighbouring counters can resemble a payment-card number to
@@ -382,17 +395,21 @@ final class StallMonitor {
     }
 }
 
-/// The indicator: a translucent card in the lower third with a spinner and two lines of text,
-/// over the last guest frame (FX overlay colors). Never takes mouse events, except on its
-/// "Report…" link while it says SteamOS is not responding; when hidden it is `isHidden` with
-/// every animation removed.
+/// The indicator: a translucent card with a spinner and two lines of text over the last guest
+/// frame (FX overlay colors), in the lower third (GPU idle) or the upper left corner (shader
+/// compiles, ShaderCompileMonitor). Never takes mouse events, except on its "Report…" link while
+/// it says SteamOS is not responding; when hidden it is `isHidden` with every animation removed.
 final class StallIndicatorView: NSView {
+    enum Placement { case lowerThird, topLeft }
+    let placement: Placement
     private let card = CALayer()
     private let track = CAShapeLayer()
     private let arc = CAShapeLayer()
     private let titleLayer = CATextLayer()
     private let detailLayer = CATextLayer()
     private let linkLayer = CATextLayer()
+    private let barTrack = CALayer()
+    private let barFill = CALayer()
     private var title = ""
     private var detail = ""
     private(set) var shown = false
@@ -424,8 +441,16 @@ final class StallIndicatorView: NSView {
     }
     /// layout() places the link, then onVisibilityChange re-decides the cursor over it.
     private var reportLinkChanged = false
+    /// A progress bar under the text (0...1), nil for none (the GPU-idle card).
+    var progress: Double? {
+        didSet {
+            guard progress != oldValue else { return }
+            if (progress == nil) != (oldValue == nil) { needsLayout = true } else { placeBarFill() }
+        }
+    }
 
-    override init(frame: NSRect) {
+    init(frame: NSRect, placement: Placement = .lowerThird) {
+        self.placement = placement
         super.init(frame: frame)
         wantsLayer = true
         layer = CALayer()
@@ -448,6 +473,12 @@ final class StallIndicatorView: NSView {
             t.isWrapped = false
             card.addSublayer(t)
         }
+        barTrack.backgroundColor = OverlayView.color(0xffffff, 0.1)
+        barFill.backgroundColor = OverlayView.color(0x66c0f4)
+        barTrack.isHidden = true
+        barFill.isHidden = true
+        card.addSublayer(barTrack)
+        card.addSublayer(barFill)
         card.addSublayer(track)
         card.addSublayer(arc)
         layer!.addSublayer(card)
@@ -586,11 +617,16 @@ final class StallIndicatorView: NSView {
         let linkWidth = link.map { ceil($0.size().width) + 2 } ?? 0
         let linkSpace = link == nil ? 0 : gap + linkWidth
         let width = min(b.width - 32, pad + spin + gap + textWidth + linkSpace + pad + 4 * k)
-        let height = 62 * k
+        // A progress bar adds a row under the text.
+        let bar = progress != nil
+        let height = (bar ? 72 : 62) * k
+        let lift = bar ? 5 * k : 0
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for l in [layer!, card, track, arc, titleLayer, detailLayer, linkLayer] { l.contentsScale = scale }
-        card.frame = CGRect(x: (b.width - width) / 2, y: (b.height * 0.26 - height / 2).rounded(), width: width, height: height).integral
+        let x = placement == .topLeft ? 16 * k : (b.width - width) / 2
+        let y = placement == .topLeft ? b.height - height - 16 * k : (b.height * 0.26 - height / 2).rounded()
+        card.frame = CGRect(x: x, y: y, width: width, height: height).integral
         card.cornerRadius = 14 * k
         card.shadowRadius = 18 * k
         card.shadowPath = CGPath(roundedRect: card.bounds, cornerWidth: card.cornerRadius, cornerHeight: card.cornerRadius, transform: nil)
@@ -604,8 +640,14 @@ final class StallIndicatorView: NSView {
         }
         let textX = pad + spin + gap
         let textW = max(0, width - textX - pad - linkSpace)
-        titleLayer.frame = CGRect(x: textX, y: height / 2 + 1 * k, width: textW, height: 20 * k)
-        detailLayer.frame = CGRect(x: textX, y: height / 2 - 18 * k, width: textW, height: 16 * k)
+        titleLayer.frame = CGRect(x: textX, y: height / 2 + 1 * k + lift, width: textW, height: 20 * k)
+        detailLayer.frame = CGRect(x: textX, y: height / 2 - 18 * k + lift, width: textW, height: 16 * k)
+        barTrack.frame = CGRect(x: textX, y: 11 * k, width: textW, height: 4 * k)
+        barTrack.cornerRadius = 2 * k
+        barFill.cornerRadius = 2 * k
+        barTrack.isHidden = !bar
+        barFill.isHidden = !bar
+        placeBarFill()
         linkLayer.frame = link == nil ? .zero : CGRect(x: width - pad - linkWidth, y: (height - 18 * k) / 2, width: linkWidth, height: 18 * k)
         titleLayer.string = t
         detailLayer.string = d
@@ -617,6 +659,16 @@ final class StallIndicatorView: NSView {
             reportLinkChanged = false
             onVisibilityChange?()
         }
+    }
+
+    private func placeBarFill() {
+        guard let progress else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        var fill = barTrack.frame
+        fill.size.width *= CGFloat(min(max(progress, 0), 1))
+        barFill.frame = fill
+        CATransaction.commit()
     }
 
     /// Render the indicator (model values) over `background` at `scale` pixels per point.

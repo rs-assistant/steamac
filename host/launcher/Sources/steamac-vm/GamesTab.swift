@@ -19,6 +19,7 @@ struct GamesTab: View {
     }
 
     var body: some View {
+        let games = self.games
         Form {
             Section {
                 Toggle(isOn: $settings.shareGameStats) {
@@ -55,21 +56,16 @@ struct GamesTab: View {
             } header: {
                 Text("Games")
             } footer: {
-                Text("Ratings are optional and shared with the statistics. A game with Share off is kept only on this Mac.")
-                    .font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Ratings are optional. Sessions and ratings are uploaded only for games with sharing enabled.")
+                    if !games.isEmpty {
+                        Text("Recommendations aren't fetched automatically. Get Recommendation and Retry send the game's Steam App ID and this Mac's RAM, GPU core count, and performance core count to the statistics service, even with sharing off.")
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onAppear {
-            recommendations.reset()
-            for game in games { recommendations.fetch(game.appid, sharing: settings.shareGameStats) }
-        }
-        .onChange(of: games.map(\.appid)) { _, ids in
-            for id in ids { recommendations.fetch(id, sharing: settings.shareGameStats) }
-        }
-        .onChange(of: settings.shareGameStats) { _, on in
-            recommendations.reset()
-            for game in games { recommendations.fetch(game.appid, sharing: on) }
-        }
+        .onAppear { recommendations.reset() }
     }
 }
 
@@ -122,7 +118,7 @@ private struct GameProfileRow: View {
             }
             recommendation
         }
-        .onAppear { env = profile.env; recommendations.fetch(appid, sharing: settings.shareGameStats) }
+        .onAppear { env = profile.env }
         .alert("Allow DXMT?", isPresented: $showSecurity) {
             Button("Allow DXMT") { settings.wmtr = true }
             Button("Cancel", role: .cancel) {}
@@ -138,13 +134,19 @@ private struct GameProfileRow: View {
                 Button("Apply") {
                     settings.setProfile(row.profile, for: appid)
                     env = row.profile.env
+                    // a DXMT recommendation does nothing while Allow DXMT is off: ask for it right away
+                    if row.profile.gfx == "dxmt" && !settings.wmtr { showSecurity = true }
                 }.disabled(!row.usable)
             }
         case .loading: Text("Recommended: loading…").font(.caption).foregroundStyle(.secondary)
-        case .sharingOff:
-            Text("Recommended: needs Share game statistics (the lookup sends this game and the Mac's RAM and GPU size to the statistics service)")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        default: Text("Recommended: unavailable").font(.caption).foregroundStyle(.secondary)
+        case .unavailable:
+            HStack {
+                Text("Recommended: unavailable").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Retry") { recommendations.fetch(appid) }
+            }
+        case nil:
+            Button("Get Recommendation") { recommendations.fetch(appid) }
         }
     }
 }
@@ -186,7 +188,7 @@ private struct GameStatsRow: View {
             Toggle("Share", isOn: Binding(get: { game.sharing }, set: { store.setSharing($0, for: game.appid) }))
                 .toggleStyle(.checkbox)
                 .help(sharingOn ? String(localized: "Send this game's sessions and rating")
-                      : String(localized: "Turn on Share game statistics above to send anything"))
+                      : String(localized: "Turn on Share game statistics above to upload sessions and ratings"))
         }
     }
 
@@ -201,19 +203,28 @@ private struct GameStatsRow: View {
         return parts.joined(separator: " · ")
     }
 
-    /// The newest session: "Last session: 54 FPS (1% low 31) · 5.4 GB game memory · KosmicKrisp", or
-    /// "Last session: no window appeared" for a launch that never showed.
+    /// The VM's Vulkan driver isn't the game's renderer for a Metal run.
     private var lastSession: String? {
         guard let r = game.sessions.first?.report else { return nil }
-        guard r.launched else { return String(localized: "Last session: no window appeared") }
-        var parts: [String] = []
+        let graphics: String
+        switch r.gfx {
+        case "gptk": graphics = "GPTK (D3DMetal)"
+        case "dxmt": graphics = "DXMT"
+        default:
+            let driver = LauncherSettings.VulkanDriver(rawValue: r.vm.driver)?.name ?? r.vm.driver
+            graphics = r.gfx == "vulkan" ? "Vulkan · " + driver : driver
+        }
+        guard r.launched else {
+            let failure = String(localized: "Last session: no window appeared")
+            return r.gfx == nil ? failure : failure + " · " + graphics
+        }
+        var parts = [graphics]
         if let f = r.fps {
             parts.append(String(localized: "\(Int(f.avg.rounded())) FPS (1% low \(Int(f.low1.rounded())))"))
         }
         if let mib = r.mem?.gameMiB {
             parts.append(String(localized: "\(ByteCountFormatter.string(fromByteCount: Int64(mib) << 20, countStyle: .memory)) game memory"))
         }
-        parts.append(LauncherSettings.VulkanDriver(rawValue: r.vm.driver)?.name ?? r.vm.driver)
         return String(localized: "Last session: \(parts.joined(separator: " · "))")
     }
 }

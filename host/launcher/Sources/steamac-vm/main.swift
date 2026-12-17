@@ -34,10 +34,18 @@ MetalHUD.configure(isChild: Supervisor.isChild, headless: options.headless, requ
 if options.selftestMetalCache { MetalCompilerCache.selfTest() }
 // Before CrashReporting's GPU tags, the window or either Vulkan driver can initialise Metal.
 MetalCompilerCache.prepare()
+// The VM process: before virglrenderer loads a Vulkan driver, which looks the store up (ShaderStore)
+if Supervisor.isChild { ShaderStore.open(settings: settings) }
 
 // MoltenVK (loaded by virglrenderer in this process) logs every instance/device creation at info
 // level, which buries the guest console. Errors only, unless the user asks for more.
 setenv("MVK_CONFIG_LOG_LEVEL", "1", 0)
+// Settings > Shaders "Compile shaders without stopping the game" off: KosmicKrisp's draws and
+// dispatches wait for their program (read when a device is created, so per boot)
+if Supervisor.isChild && !settings.asyncShaderCompile {
+    setenv("MESA_KK_ASYNC_DRAWS", "0", 1)
+    log("shaders: draws and dispatches wait for their program (asynchronous compilation off)")
+}
 
 // Crash reporting (Settings > General; both the supervisor and each VM process).
 CrashReporting.setUp(options: options, settings: settings)
@@ -45,6 +53,7 @@ CrashReporting.runTests(&options)
 
 if options.selftestDisplay { SelfTest.run(options) }
 if options.selftestOverlay { OverlaySelfTest.run(options) }
+if options.overlayPreview { OverlayPreview.run(options) }
 if options.selftestStall { StallSelfTest.run(options) }
 if options.selftestPill { PillSelfTest.run(options) }
 if options.selftestSettings { SettingsSelfTest.run(options, overrides: settingsOverrides) }
@@ -66,6 +75,18 @@ if let disk = options.growDisk {
         exit(1)
     }
 }
+if let disk = options.shrinkDisk {
+    do {
+        guard options.explicit.contains("--home-gib") else { throw OptionError("--shrink-disk requires --home-gib N") }
+        let request = try DiskShrinker.request(path: disk, homeGiB: options.createHomeGiB)
+        _ = try DiskShrinker.apply(request, allowGuestPass: false)
+        print("Disk shrunk to \(request.homeGiB) GiB home capacity.")
+        exit(0)
+    } catch {
+        FileHandle.standardError.write("shrink-disk: \(error)\n".data(using: .utf8)!)
+        exit(1)
+    }
+}
 if let disk = options.showSSHPassword {
     guard let id = GuestPassword.identity(ofDisk: disk) else { fatal("\(disk): not a GPT disk image") }
     guard let state = GuestPassword.state(disk: id), let pw = GuestPassword.password(disk: id) else {
@@ -73,6 +94,15 @@ if let disk = options.showSSHPassword {
     }
     print("user \(GuestPassword.user)\npassword \(pw)\nstate \(state.rawValue)\ndisk \(id)")
     exit(0)
+}
+// Refuse before first-run disk creation, gvproxy, or libkrun startup. A VM's paravirtual GPU
+// can initialise Metal successfully while the nested Hypervisor API cannot create a guest.
+let hostEnvironment = VM.HostEnvironment.current
+log("virtualization host: \(hostEnvironment.diagnostic)")
+if let reason = hostEnvironment.rejection {
+    log("SteamOS startup refused: \(reason)")
+    MainActor.assumeIsolated { AppBundle.alertIfLaunchedFromFinder("SteamOS could not start", reason) }
+    exit(CrashReporting.startupRejectedStatus)
 }
 // The process the user runs supervises one VM process per boot (see Supervisor); it re-reads
 // the settings before every boot.
@@ -113,6 +143,15 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     /// SteamOS can take ~2 min to stop (systemd stop-job timeouts) before libkrun exits.
     static let gracePeriod: TimeInterval = 180
 
+    private var shrinkingHome: Bool { progress?.isShrinking == true }
+
+    private func requireShrinkFinished() -> Bool {
+        guard shrinkingHome else { return true }
+        log("shrink-disk: shutdown, restart and updates are unavailable until the disk is ready")
+        window?.setStatus(String(localized: "Wait until the disk shrink is finished."))
+        return false
+    }
+
     /// Force quit: no relaunch even if a restart was pending; the status tells the supervisor the
     /// user asked for it (CrashReporting.forceQuitStatus).
     private func forceQuit() -> Never {
@@ -122,6 +161,14 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     }
 
     func requestShutdown(force: Bool = false) {
+        // Force quit stays possible during the shrink boot (Ctrl+] twice, the menu after its
+        // confirmation): the journal on the disk survives it, and the supervisor cancels the
+        // shrink when home is still safe at its old size (Supervisor.run).
+        if force && shrinkingHome {
+            log("shrink-disk: force quit during the shrink boot")
+            forceQuit()
+        }
+        guard requireShrinkFinished() else { return }
         CrashReporting.noteUserExit()
         if let at = requestedAt {
             // A terminal ^C reaches both the supervisor and us; its forwarded copy is not a second request.
@@ -162,6 +209,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     /// (power key, grace period, never a force quit); Sparkle installs once the launcher is gone.
     /// A shutdown or restart already under way serves (a restart became the update's relaunch).
     func shutdownForUpdate() {
+        guard requireShrinkFinished() else { return }
         if requestedAt != nil { log("update: SteamOS is already shutting down"); return }
         if let progress, case .shutdown = progress.state.phase { log("update: SteamOS is already shutting down"); return }
         requestShutdown()
@@ -170,6 +218,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     /// "Restart VM" (menu / Settings): power the guest off cleanly, then the supervisor boots it
     /// again with the current settings.
     func requestRestart() {
+        guard requireShrinkFinished() else { return }
         CrashReporting.noteUserExit()
         guard requestedAt == nil, let vm, let progress else { return }
         requestedAt = Date()
@@ -206,7 +255,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     /// The VM may be paused (suspend, guest sleep): not while SteamOS shuts down or restarts (it
     /// must run to finish).
     var canPause: Bool {
-        requestedAt == nil && (progress.map { if case .shutdown = $0.state.phase { return false } else { return true } } ?? true)
+        !shrinkingHome && requestedAt == nil && (progress.map { if case .shutdown = $0.state.phase { return false } else { return true } } ?? true)
     }
 
     @discardableResult
@@ -228,6 +277,7 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     /// a user's Quit asks first (the suspended state is lost; SuspendController.askQuit, answered
     /// later without a modal loop); logout / restart / shutdown of the Mac does not.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard requireShrinkFinished() else { return .terminateCancel }
         // Sparkle's installer asks the app to quit once the update is handed over; SteamOS's
         // shutdown for it is under way (shutdownForUpdate): another request would force-quit.
         if Lifecycle.quitByUpdater {
@@ -261,23 +311,41 @@ final class Lifecycle: NSObject, NSApplicationDelegate {
     }
     @objc func menuShutdown() { requestShutdown() }
     @objc func menuRestart() { requestRestart() }
-    @objc func menuForceQuit() { requestShutdown(force: true) }
+    @objc func menuForceQuit() {
+        if shrinkingHome {
+            // A shrink boot runs e2fsck/resize2fs from the guest's rootfs: if that hangs, this is
+            // the way out. Stopping a resize midway is a power cut for home, so ask first.
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = String(localized: "Force quit while the disk is shrinking?")
+            alert.informativeText = String(localized: "Only do this if the shrink seems stuck. If home is still safe at its old size, the shrink is cancelled. If the filesystem was in the middle of resizing, the next start runs the shrink boot again to check and repair home, and files can be lost.")
+            alert.addButton(withTitle: String(localized: "Force Quit"))
+            alert.addButton(withTitle: String(localized: "Cancel"))
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        }
+        requestShutdown(force: true)
+    }
     @objc func menuFullscreen() { window?.window.toggleFullScreen(nil) }
     @objc func menuGrab() { window?.grabPointer() }
     @objc func menuOverlay() { window?.toggleOverlay() }
     @objc func menuMetalHUD() { window?.toggleMetalHUD() }
-    @objc func menuSettings() { settingsWindow?.show() }
+    @objc func menuSettings() { if requireShrinkFinished() { settingsWindow?.show() } }
     @objc func menuReport() { report?() }
-    @objc func menuCheckForUpdates() { UpdateChecker.shared.menuAction() }
+    @objc func menuCheckForUpdates() { if requireShrinkFinished() { UpdateChecker.shared.menuAction() } }
 }
 
 extension Lifecycle: NSMenuItemValidation {
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if shrinkingHome, let action = item.action,
+           [#selector(menuShutdown), #selector(menuRestart),
+            #selector(menuSuspend), #selector(menuSettings), #selector(menuCheckForUpdates)].contains(action) {
+            return false
+        }
         if item.action == #selector(menuMetalHUD) {
             item.state = LauncherSettings.shared.metalHUD ? .on : .off
             // libMTLHud's own item (MainMenu.adoptHUDMenuItems): titled and ticked like the View menu item.
             if item.tag == MainMenu.adoptedHUDItemTag { item.title = String(localized: "Show Metal Performance HUD (Ctrl+Cmd+P)") }
-            item.toolTip = MetalHUD.driver == .kosmickrisp ? MetalHUD.kosmicKrispNote : MetalHUD.restartNote
+            item.toolTip = MetalHUD.crashWarning + " " + MetalHUD.restartNote
         }
         if item.action == #selector(menuCheckForUpdates) {
             item.title = UpdateChecker.shared.menuTitle
@@ -311,7 +379,9 @@ do {
     atexit { Lifecycle.console?.restoreTerminal() }
     Lifecycle.console = console
 
-    let progress = BootProgress(restarting: Supervisor.bootNumber > 1)
+    let shrinkBoot = Supervisor.isShrinkBoot || options.cmdline.split(separator: " ").prefix(while: { $0 != "--" })
+        .contains { $0.hasPrefix(DiskShrinker.cmdlineFlagPrefix) }
+    let progress = BootProgress(restarting: Supervisor.bootNumber > 1, shrinking: shrinkBoot)
     lifecycle.progress = progress
     progress.onBootFailure = { detail in
         guard !options.headless, let window = lifecycle.window?.window else { return }
@@ -330,12 +400,27 @@ do {
         GameSessionTracker.consoleLine(line)
     }
     let progressPort = try ProgressPort()
+    progress.onShrink = { ok, reason in
+        if !ok { log("shrink-disk: guest reported failure: \(DiskShrinker.displayFailure(reason))") }
+        if let dir = Supervisor.runDir {
+            do {
+                let result = ok ? "done" : "failed \(reason)"
+                try Data(result.utf8).write(to: URL(fileURLWithPath: Supervisor.shrinkResultMarker(dir)), options: .atomic)
+            } catch {
+                log("shrink-disk: cannot record the guest result: \(error)")
+                return
+            }
+        }
+        progressPort.send("shrink-ack")
+    }
     // Log bundles and compact-disk replies share fx.progress with BootProgress.
     let guestLogs = GuestLogs(port: progressPort)
     let diskCompact = DiskCompact(port: progressPort)
+    let memoryReclaim = MemoryReclaim(port: progressPort, automatic: options.memoryReclaim)
     progressPort.start { line in
         if guestLogs.handle(line) { return }
         if diskCompact.handle(line) { return }
+        if memoryReclaim.handle(line) { return }
         progress.guestLine(line)
     }
     progress.onRebootIntent = {
@@ -349,8 +434,10 @@ do {
         log("guest is rebooting: the VM will be restarted")
     }
     progress.onGameName = { id, name in settings.setGameName(name, for: id) }
-    // `appid` tag of crash/error reports (the window and GamePause chain their handlers after this).
-    progress.onFocus = { CrashReporting.focusedGame($0) }
+    progress.onFocus = { focus in
+        if case .game(let appid) = focus { ShaderStore.setApp(appid) } else { ShaderStore.setApp(nil) }
+    }
+    CrashReporting.trackGameContext(progress)
     lifecycle.gameProfiles = GameProfileController(settings: settings, progress: progress, port: progressPort,
         options: options, window: { lifecycle.window?.window }, restart: { lifecycle.requestRestart() })
     progress.onProvision = { ok, reason in Provision.finished(ok: ok, reason: reason, payload: options.provisionPayload) }
@@ -374,7 +461,14 @@ do {
                     clockPort: clockPort, sleepPort: sleepPort, padPorts: padPorts, clipboardPort: clipboardPort,
                     inputs: inputs, netSocket: Supervisor.netSocket)
     lifecycle.vm = vm
+    // SteamOS drops its page cache while macOS is short of memory and no game runs.
+    let previousGameEvent = progress.onGameEvent
+    progress.onGameEvent = { e in previousGameEvent?(e); memoryReclaim.gameEvent(e) }
+    memoryReclaim.start()
+    DebugControl.memoryReclaim = memoryReclaim
     let gamepad = padPorts.isEmpty ? nil : GamepadBridge(ports: padPorts, settings: settings, typeOverride: options.padType)
+    // The store commits within a second anyway; libkrun ends this process with _exit (no atexit)
+    progress.onShutdown = { [weak gamepad] _ in gamepad?.guestStopping(); ShaderStore.flush() }
     let sound = SoundControl()
     if vm.hasSound {
         sound.attach(ctx: vm.ctx, settings: settings)
@@ -460,6 +554,7 @@ do {
                               pixelScale: options.pixelScale, renderer: renderer, inputs: inputs, mouseMode: options.mouseMode)
     if let f = Supervisor.windowFrame, !f.isEmpty { wc.window.setFrame(NSRectFromString(f), display: false) }
     presenter.view = wc.view
+    wc.view.guestRefreshRate = options.refreshRate
     PerfStats.instance.attach(view: wc.view)
     wc.view.metalLayer.framebufferOnly = false   // SIGUSR1 can read back the presented drawable
     windowController = wc
@@ -488,12 +583,15 @@ do {
     let stall = StallMonitor(view: wc.stallView, sample: gpuCounters)
     stall.onNotResponding = { CrashReporting.stallNotResponding($0) }
     wc.attach(stall: stall)
+    // "Compiling shaders…" while the Vulkan driver compiles Metal programs (KosmicKrisp).
+    let compiles = ShaderCompileMonitor(view: wc.compileView)
+    wc.attach(compiles: compiles)
     // After `ready`: "Waiting for SteamOS to draw…" when the window shows no / a black picture.
     let noPicture = NoPictureGuard { presenter.scanout.probe(sampleIfNewerThan: $0) }
     wc.attach(noPicture: noPicture)
     // Settings > General "Pause the game" in the background; no GPU-idle card while frozen.
     let gamePause = GamePause(settings: settings, progress: progress) { progressPort.send($0) }
-    gamePause.onChange = { stall.paused = $0 }
+    gamePause.onChange = { stall.paused = $0; compiles.gamePaused = $0 }
     // Game statistics (Settings > Games): one report per game run, frames counted while it has focus.
     let gameStats = GameSessionTracker(options: options, progress: progress) { [weak wc] in wc?.window }
     DebugControl.gameStats = gameStats
@@ -506,6 +604,7 @@ do {
     progress.onFocus = { f in
         focusBeforeKeyboard?(f)
         keyboardLayouts.focused(f)
+        gamepad?.setGuestFocus(f)
     }
     keyboardLayouts.start()
     let streamCapture = StreamCapture(presenter: presenter, renderer: renderer, view: wc.view)
@@ -528,6 +627,7 @@ do {
     // Suspended or asleep: the Mac may sleep.
     suspender.onPausedChange = { paused in
         noPicture.vmPaused = paused
+        compiles.vmPaused = paused
         gamepad?.vmPaused(paused)
         clipboard?.vmPaused = paused
         gameStats.vmPaused = paused
@@ -561,17 +661,50 @@ do {
     let settingsWindow = SettingsWindowController(context: settingsContext)
     lifecycle.settingsContext = settingsContext
     lifecycle.settingsWindow = settingsWindow
-    wc.onOpenSettings = { settingsWindow.show() }
-    func openReport(_ origin: String, on parent: NSWindow) {
+    wc.onOpenSettings = { lifecycle.menuSettings() }
+    /// `text`: a description to start from (the notice after a game closed).
+    func openReport(_ origin: String, on parent: NSWindow, text: String? = nil) {
         wc.releasePointer()
         let context = ReportContext(origin: origin, options: options, runDir: Supervisor.runDir, guest: guestLogs,
                                     captureScreenshot: { done in wc.captureWindow { drawable, _ in done(drawable) } },
                                     controllerDiagnostics: { gamepad?.diagnosticLines().joined(separator: "\n") ?? "No gamepad bridge" })
-        MainActor.assumeIsolated { _ = ReportSheet.present(on: parent, context: context) }
+        MainActor.assumeIsolated {
+            let model = ReportSheet.present(on: parent, context: context)
+            if let text, model.text.isEmpty { model.text = text }
+        }
     }
     lifecycle.report = { openReport("menu", on: wc.window) }
     settingsContext.reportProblem = { openReport("settings", on: settingsWindow.window) }
     wc.stallView.onReport = { openReport("stall", on: wc.window) }
+    // From the Mac a game that crashed and one that was quit look the same (its process and GPU
+    // contexts go away; LineScanner.isTeardown), so nothing is reported by itself: after a game
+    // the player saw closes after a short session or under memory pressure
+    // (GameSessionTracker.offersReportAfterExit), a notice offers Report… with this session's logs.
+    gameStats.onGameEnd = { id, title, report, how in
+        guard how == .exit, report.launched,
+              GameSessionTracker.offersReportAfterExit(playS: report.playS,
+                                                       hostPressure: CrashReporting.HostMemory.current().pressure)
+        else { return }
+        let minutes = max(1, (report.playS + 30) / 60)
+        wc.noticeView.show(symbol: "questionmark.circle.fill", tint: 0x66c0f4,
+                           title: String(localized: "\(title) closed"),
+                           detail: String(localized: "Did it close by itself? Report it with the logs of this session."),
+                           link: String(localized: "Report…"), duration: 12) {
+            openReport("game", on: wc.window,
+                       text: String(localized: "\(title) (Steam app \(String(id))) closed by itself after \(minutes) min of play."))
+        }
+    }
+    // A game starting while macOS is under memory pressure: the VM's RAM gets compressed and
+    // swapped, and games stutter or close (a 24 GB Mac with 28 GB of swap in use, STEAMAC report).
+    gameStats.onGameStart = { id in
+        let memory = CrashReporting.HostMemory.current()
+        guard memory.pressure == "warning" || memory.pressure == "critical" else { return }
+        log("memory: \(id) started under host memory pressure (\(memory.summary))")
+        wc.noticeView.show(symbol: "memorychip.fill", tint: 0xf0a030,
+                           title: String(localized: "Your Mac is low on memory"),
+                           detail: String(localized: "\(gameStats.title(of: id)) may stutter or close. Quit other apps to free memory."),
+                           duration: 10)
+    }
     MainActor.assumeIsolated { ReportControl.open = { openReport("control", on: wc.window) } }
     MainMenu.install(target: lifecycle, settings: #selector(Lifecycle.menuSettings), report: #selector(Lifecycle.menuReport),
                      checkForUpdates: #selector(Lifecycle.menuCheckForUpdates),
@@ -595,11 +728,13 @@ do {
         gamePause.setAppActive(NSApp.isActive)
         clipboard?.setAppActive(NSApp.isActive)
     }
-    if settings.showOverlay { wc.overlay.show() }
+    if shrinkBoot || settings.showOverlay { wc.overlay.show() }
     if options.fullscreen && !wc.window.styleMask.contains(.fullScreen) { wc.window.toggleFullScreen(nil) }
     gamepad?.start()
     // New-version check (first boot of this launch; Settings > General), after the window is up.
-    UpdateChecker.shared.start(vmWindow: { [weak wc] in wc?.window }, shutdownForUpdate: { lifecycle.shutdownForUpdate() })
+    if !shrinkBoot {
+        UpdateChecker.shared.start(vmWindow: { [weak wc] in wc?.window }, shutdownForUpdate: { lifecycle.shutdownForUpdate() })
+    }
     if let d = options.inputSelftestDelay { InputSelfTest.schedule(after: d, window: wc, gamepad: gamepad) }
     if let d = options.resizeSelftestDelay {
         ResizeSelfTest.start(after: d, window: wc, display: display, progress: progress,
@@ -619,6 +754,14 @@ do {
     MainActor.assumeIsolated { AppBundle.alertIfLaunchedFromFinder("SteamOS is already running", error.localizedDescription) }
     exit(CrashReporting.startupRejectedStatus)
 } catch let error as DiskLock.AccessDenied {
+    log("error: \(error)")
+    MainActor.assumeIsolated { AppBundle.alertIfLaunchedFromFinder("SteamOS could not start", error.localizedDescription) }
+    exit(CrashReporting.startupRejectedStatus)
+} catch let error as DiskLock.Unavailable {
+    log("error: \(error)")
+    MainActor.assumeIsolated { AppBundle.alertIfLaunchedFromFinder("SteamOS could not start", error.localizedDescription) }
+    exit(CrashReporting.startupRejectedStatus)
+} catch let error as Gvproxy.NoSpace {
     log("error: \(error)")
     MainActor.assumeIsolated { AppBundle.alertIfLaunchedFromFinder("SteamOS could not start", error.localizedDescription) }
     exit(CrashReporting.startupRejectedStatus)

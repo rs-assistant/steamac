@@ -33,6 +33,10 @@ final class DiskCreator {
         var localizedDetail: String
         /// Overall 0...1.
         var fraction: Double
+        /// The `segments` key (meta, download, verify, reconstruct, write, payload).
+        var stage = ""
+        /// Progress within `stage`, 0...1.
+        var stageFraction = 0.0
     }
 
     struct Result {
@@ -88,6 +92,19 @@ final class DiskCreator {
         "meta": (0, 1), "download": (1, 2), "verify": (3, 1), "reconstruct": (4, 70), "write": (74, 25), "payload": (99, 1),
     ]
 
+    /// Overall fraction at `fraction` of `stage`.
+    static func overallFraction(stage: String, _ fraction: Double) -> Double {
+        let (start, weight) = segments[stage] ?? (0, 0)
+        return (start + weight * max(0, min(1, fraction))) / 100
+    }
+
+    /// The overall range (0...1) the given stages cover together.
+    static func overallRange(stages: [String]) -> ClosedRange<Double> {
+        let spans = stages.compactMap { segments[$0] }
+        guard let lo = spans.map(\.0).min(), let hi = spans.map({ $0.0 + $0.1 }).max() else { return 0...0 }
+        return lo / 100 ... hi / 100
+    }
+
     /// Called on the worker thread.
     var onStatus: ((Status) -> Void)?
     private let lock = NSLock()
@@ -113,12 +130,12 @@ final class DiskCreator {
 
     private func status(_ stage: String, _ title: LocalizedStringResource, _ detail: String = "", _ fraction: Double = 0,
                         localizedDetail: String? = nil) {
-        let (start, weight) = DiskCreator.segments[stage] ?? (0, 0)
         var englishTitle = title
         englishTitle.locale = Locale(identifier: "en")
         onStatus?(Status(title: String(localized: englishTitle), detail: detail,
                          localizedTitle: String(localized: title), localizedDetail: localizedDetail ?? detail,
-                         fraction: (start + weight * max(0, min(1, fraction))) / 100))
+                         fraction: DiskCreator.overallFraction(stage: stage, fraction), stage: stage,
+                         stageFraction: max(0, min(1, fraction))))
     }
 
     // MARK: tools
@@ -411,7 +428,19 @@ final class DiskCreator {
         guard stat(path, &st) == 0 else {
             let error = errno
             if error != ENOENT { throw OptionError("\(path): \(String(cString: strerror(error)))") }
-            log("create-disk: missing reconstructed rootfs: \(DiskCreationFilesystem.fileDiagnostic(path)); parent: \(DiskCreationFilesystem.diagnostic(directory: (path as NSString).deletingLastPathComponent))")
+            let parent = (path as NSString).deletingLastPathComponent
+            log("create-disk: missing reconstructed rootfs: \(DiskCreationFilesystem.fileDiagnostic(path)); parent: \(DiskCreationFilesystem.diagnostic(directory: parent))")
+            // The whole destination folder is gone (drive disconnected or unmounted, folder moved):
+            // an expected filesystem condition, not a launcher defect (STEAMAC-CR). A missing file
+            // in a folder that is still there stays reportable.
+            var fs = statfs()
+            if statfs(parent, &fs) != 0 {
+                let parentError = errno
+                if let rejection = DiskCreationFilesystem.rejection(
+                    errno: parentError, detail: "\(parent): destination folder is no longer available: \(String(cString: strerror(parentError)))") {
+                    throw rejection
+                }
+            }
             throw OptionError("\(path): reconstructed SteamOS file is unavailable: \(String(cString: strerror(error))). Check that the drive is connected and no other program is moving or deleting its files, then try again",
                 localized: String(localized: "\(path): reconstructed SteamOS file is unavailable. Check that the drive is connected and no other program is moving or deleting its files, then try again"))
         }
@@ -448,10 +477,52 @@ final class DiskCreator {
 
     // MARK: metadata
 
+    /// Valve metadata is downloaded before the signed bundle. A portal/proxy response or an
+    /// incomplete body here is an expected download failure, not a Foundation JSON-parser bug.
+    struct MetadataResponseFailure: LocalizedError, CustomStringConvertible {
+        let diagnostic: String
+        var description: String {
+            "Can't download SteamOS information from Valve's servers. The response was empty, incomplete, or invalid. Check your internet connection, sign in to the network if required, or try without a VPN, proxy, or network filter, then try again. Technical details are in the launcher log. (\(diagnostic))"
+        }
+        var errorDescription: String? {
+            String(localized: "Can't download SteamOS information from Valve's servers. The response was empty, incomplete, or invalid. Check your internet connection, sign in to the network if required, or try without a VPN, proxy, or network filter, then try again. Technical details are in the launcher log.")
+        }
+    }
+
     func candidate(branch: String) throws -> Candidate {
         let url = URL(string: DiskCreator.metaURL + branch + ".json")!
-        let data = try fetch(url)
-        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw OptionError("\(url): not a JSON object") }
+        let result = try fetch(url)
+        return try DiskCreator.candidate(data: result.data, response: result.response, url: url)
+    }
+
+    private static func metadataDiagnostic(data: Data, response: URLResponse?, url: URL, reason: String) -> String {
+        let http = response as? HTTPURLResponse
+        let status = http.map { String($0.statusCode) } ?? "unavailable"
+        let type = http?.value(forHTTPHeaderField: "Content-Type") ?? "(missing)"
+        let prefix = String(reflecting: String(decoding: data.prefix(160), as: UTF8.self))
+        let detail = "\(url): \(reason); HTTP \(status); Content-Type \(String(reflecting: type)); body \(data.count) bytes; first bytes \(prefix)"
+        log("create-disk: metadata response: \(detail)")
+        return detail
+    }
+
+    static func candidate(data: Data, response: URLResponse?, url: URL) throws -> Candidate {
+        let http = response as? HTTPURLResponse
+        func diagnostic(_ reason: String) -> String {
+            metadataDiagnostic(data: data, response: response, url: url, reason: reason)
+        }
+        guard let http, http.statusCode == 200 else {
+            throw MetadataResponseFailure(diagnostic: diagnostic("unexpected HTTP response"))
+        }
+        let object: Any
+        do { object = try JSONSerialization.jsonObject(with: data) }
+        catch {
+            throw MetadataResponseFailure(diagnostic: diagnostic("invalid JSON: \(error)"))
+        }
+        // A valid JSON document with an incompatible schema is not evidence of a network
+        // interruption: retain reporting for upstream metadata/launcher compatibility defects.
+        guard let root = object as? [String: Any] else {
+            throw OptionError(diagnostic("not a JSON object"))
+        }
         var found: [Candidate] = []
         for key in ["minor", "major"] {
             guard let part = root[key] as? [String: Any], let list = part["candidates"] as? [[String: Any]] else { continue }
@@ -469,7 +540,9 @@ final class DiskCreator {
                 found.append(Candidate(buildID: id, version: image["version"] as? String ?? "", updatePath: path, chunksStorePath: store))
             }
         }
-        guard let newest = found.max(by: { $0.buildID < $1.buildID }) else { throw OptionError("\(url): no aarch64 candidate") }
+        guard let newest = found.max(by: { $0.buildID < $1.buildID }) else {
+            throw OptionError(diagnostic("no aarch64 candidate"))
+        }
         return newest
     }
 
@@ -479,13 +552,15 @@ final class DiskCreator {
         lock.lock(); task = t; lock.unlock()
     }
 
-    func fetch(_ url: URL) throws -> Data {
+    func fetch(_ url: URL) throws -> (data: Data, response: URLResponse?) {
         let sem = DispatchSemaphore(value: 0)
-        var result: Swift.Result<Data, Error> = .failure(Cancelled())
+        var result: Swift.Result<(data: Data, response: URLResponse?), Error> = .failure(Cancelled())
         let t = URLSession.shared.dataTask(with: url) { d, resp, err in
-            if let err { result = .failure(err) }
-            else if let code = (resp as? HTTPURLResponse)?.statusCode, code != 200 { result = .failure(OptionError("\(url): HTTP \(code)")) }
-            else { result = .success(d ?? Data()) }
+            if let err {
+                _ = DiskCreator.metadataDiagnostic(data: d ?? Data(), response: resp, url: url, reason: "\(err)")
+                result = .failure(err)
+            }
+            else { result = .success((d ?? Data(), resp)) }
             sem.signal()
         }
         setTask(t)
@@ -528,12 +603,29 @@ final class DiskCreator {
 
     // MARK: desync
 
+    /// desync parses index and store locations (not output files) as URLs with Go's net/url: a local
+    /// path with a control character fails ("invalid control character in URL": a volume named
+    /// "SEAGATE14TB<tab>", STEAMAC-EC), '%' fails or is decoded, '#' and '?' cut it short. desync
+    /// therefore runs in the index's directory and gets local locations relative to it, made only of
+    /// names the creator chose (bundles/<build id>, desync); URLs are passed unchanged.
+    static func desyncLocation(_ location: String, relativeTo base: String) -> String {
+        if location.contains("://") { return location }
+        let from = URL(fileURLWithPath: base).standardizedFileURL.pathComponents
+        let to = URL(fileURLWithPath: location).standardizedFileURL.pathComponents
+        var common = 0
+        while common < min(from.count, to.count) && from[common] == to[common] { common += 1 }
+        let parts = Array(repeating: "..", count: from.count - common) + to[common...]
+        let relative = parts.isEmpty ? "." : parts.joined(separator: "/")
+        return location.hasSuffix("/") ? relative + "/" : relative
+    }
+
     /// Unique non-null data in the index (what the chunk store delivers and the disk stores) and
     /// its number of unique chunks (files in the chunk cache).
     func desyncInfo(_ desync: String, _ caibx: String) throws -> (bytes: UInt64, chunks: UInt64) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: desync)
-        p.arguments = ["info", caibx]
+        p.currentDirectoryURL = URL(fileURLWithPath: (caibx as NSString).deletingLastPathComponent)
+        p.arguments = ["info", (caibx as NSString).lastPathComponent]
         let out = Pipe()
         p.standardOutput = out
         // Keep stderr without a second pipe (a full stderr pipe could deadlock stdout).
@@ -561,15 +653,18 @@ final class DiskCreator {
         // A fresh output never trusts a previous rootfs as a seed. desync validates cache
         // chunk digests and repairs invalid chunks; request that explicitly.
         var args = ["extract", "--concurrency", "\(concurrency)", "--error-retry", "10", "--cache-repair=true", "--print-stats"]
-        if let cache { args += ["--cache", cache] }
-        for s in stores { args += ["--store", s] }
-        args += [caibx, out]
+        let cwd = (caibx as NSString).deletingLastPathComponent
+        let cacheLocation = cache.map { DiskCreator.desyncLocation($0, relativeTo: cwd) }
+        if let cacheLocation { args += ["--cache", cacheLocation] }
+        for s in stores { args += ["--store", DiskCreator.desyncLocation(s, relativeTo: cwd)] }
+        args += [(caibx as NSString).lastPathComponent, out]
         // desync draws its progress bar only on a terminal: give it a pty and parse "NN.NN%".
         var master: Int32 = -1, slave: Int32 = -1
         var ws = winsize(ws_row: 24, ws_col: 160, ws_xpixel: 0, ws_ypixel: 0)
         guard openpty(&master, &slave, nil, nil, &ws) == 0 else { throw OptionError("openpty: \(String(cString: strerror(errno)))") }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: desync)
+        p.currentDirectoryURL = URL(fileURLWithPath: cwd)
         p.arguments = args
         p.standardInput = FileHandle.nullDevice
         let slaveHandle = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
@@ -634,7 +729,8 @@ final class DiskCreator {
             log("create-disk: desync failed: exit \(p.terminationStatus), reason \(p.terminationReason.rawValue), received \(outputBytes) terminal bytes, last line: \(lastOutput.prefix(4096))")
             log("create-disk: desync failure target: \(DiskCreationFilesystem.diagnostic(directory: (out as NSString).deletingLastPathComponent))"
                 + (cache.map { "; cache: \(DiskCreationFilesystem.diagnostic(directory: $0))" } ?? ""))
-            if let cache, let shard = DiskCreator.failedCacheDirectory(output: recent, cache: cache) {
+            if let cacheLocation, let relativeShard = DiskCreator.failedCacheDirectory(output: recent, cache: cacheLocation) {
+                let shard = ((cwd as NSString).appendingPathComponent(relativeShard) as NSString).standardizingPath
                 log("create-disk: desync failure cache shard: \(DiskCreationFilesystem.fileDiagnostic(shard)); \(DiskCreationFilesystem.diagnostic(directory: shard))")
             }
             if cache != nil && DiskCreator.cacheRenameCollision(output: recent) {

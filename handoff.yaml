@@ -1,0 +1,77 @@
+pointers:
+  repo: "https://github.com/rs-assistant/steamac (fork of https://github.com/fxgl/steamac)"
+  main_head: "b1cc4ae (merge of PR rs-assistant/steamac#3, 2026-11-11)"
+  working_branch: "claude/inspiring-ramanujan-ikc8xj (identical content to main as of 2026-11-11; restart it from origin/main before new work)"
+  merged_prs:
+    - "rs-assistant/steamac#1: fork hardening rebased onto upstream b7d30fd (after 1.9.13)"
+    - "rs-assistant/steamac#2: CI for Mesa, layer and .app bundle (.github/workflows/app-build.yml)"
+    - "rs-assistant/steamac#3: fixes 1-5 from the review of upstream's 87 commits"
+  build_install_guide: "FORK.md (zh-TW): prerequisites, build order, install, update via git pull + rebuild"
+  fork_change_list: "git log upstream/main..origin/main (remote upstream = https://github.com/fxgl/steamac)"
+  ci_workflows:
+    - ".github/workflows/macos-check.yml: Swift compile, l10n --strict, gvproxy/desync from source"
+    - ".github/workflows/host-build.yml: full host stack + launcher selftests incl. --selftest-stream-net"
+    - ".github/workflows/guest-build.yml: kernel + QEMU smoke boot, initramfs, agent tests"
+    - ".github/workflows/app-build.yml: kernel, mesa-aarch64, mesa-x86, mesa-verify (x86_64), guest, app (macos-26); zipped app kept 7 days"
+  libkrun_fork_patches: "host/libkrun/patches/0028-0033, documented in host/libkrun/build.sh (upstream owns 0001-0027, libkrun v1.19.8)"
+  last_green_ci: "head 9f08ee6: all workflows passed; Guest build passed on cbb5a42 (last commit touching guest/)"
+
+decisions:
+  - decision: "Build the app from audited source on the user's Mac instead of trusting the official DMG"
+    why: "the official DMG cannot be verified to come from the published source"
+  - decision: "Crash reports off by default and written explicitly into defaults at first launch / reset"
+    why: "upstream reads a missing key as on; installing upstream's DMG would silently re-enable them"
+  - decision: "gvproxy and desync are built from pinned source (host/launcher/build-go-tool.sh, go1.25.14, pinned h1 sums), not downloaded"
+    why: "supply-chain verification"
+  - decision: "Update panel opens upstream's release page only (button 'View Release'), never the DMG"
+    why: "fork publishes no releases; upstream DMG would replace the fork build and its changes"
+  - decision: "Generic HID passthrough is opt-in (Settings > Controller 'Pass other controllers through', key genericHIDPassthrough); devices with keyboard/keypad/mouse/pointer collections are never passed through"
+    why: "guest gets raw device incl. feature reports; composite devices would leak keystrokes"
+  - decision: "A refused shared folder (saved or via --share) boots without the share instead of erroring"
+    why: "user chose this on 2026-11-11; a missing/unreadable --share folder still errors"
+  - decision: "Did NOT implement 'release app ignores shared folder written directly into defaults'"
+    why: "any process that can write the user's defaults can already write ~/Library/LaunchAgents; no real protection. Confinement (patch 0033) + refused folders is the actual defence"
+  - decision: "Merge PRs with merge commits, not rebase/squash"
+    why: "keeps upstream commit SHAs so future upstream syncs merge cleanly"
+  - decision: "Mesa verify runs on an x86_64 runner, not arm64"
+    why: "under qemu-user on arm64 the fault-report test crashed QEMU itself (QEMU internal SIGSEGV); x86_64 runs those chroots natively like Rosetta on the Mac"
+  - decision: "CI app job has no Docker; a stand-in docker answers exactly the 4 queries licenses.sh makes, with answers recorded from the real images in the guest job"
+    why: "macOS runners have no Docker; any other invocation of the stand-in fails"
+  - decision: "KosmicKrisp is optional in CI (continue-on-error); the CI-built app ships MoltenVK only"
+    why: "runner's paravirtual GPU fails the KosmicKrisp probe ('no Vulkan physical device'); installing an unprobed driver was rejected"
+  - decision: "STEAMAC_REPRO_FAILURE_OK=1 only in CI for MoltenVK"
+    why: "paravirtual GPU has no mesh shaders, repros cannot pass there; not for shippable builds"
+  - decision: "Do not use DXMT/wmtr (./build.sh dxmt)"
+    why: "guest receives raw host pointers (design-level issue); user does not need it. A 5-phase redesign plan was given in chat but not started"
+  - decision: "Ignore Cmd-key clipboard mapping; Ctrl+C / Ctrl+V is the accepted way"
+    why: "user's explicit choice"
+
+blockers: []
+
+next:
+  - "Ask the user to rebuild from main (git pull, then FORK.md section 3) and install the new app; they last built before PRs #1-#3"
+  - "Have the user verify on the Mac what CI cannot: boot with a shared folder (incl. Read-only), the refused-folder message in Settings, pairing a real Moonlight client via 'Pair a Device…', and the new Settings controls on screen"
+  - "Before the next upstream sync, fetch upstream/main, diff against b7d30fd, review new commits for security impact, and renumber fork libkrun patches if upstream adds 0026+"
+  - "Restart the working branch from origin/main before new work: git fetch origin main && git checkout -B claude/inspiring-ramanujan-ikc8xj origin/main"
+
+context:
+  user_preferences:
+    - "Reply in Traditional Chinese (Taiwan); technical terms may stay English"
+    - "Plain, matter-of-fact; no filler, hype, emojis; never fabricate paths/output/results; do not mark unverified work as done"
+    - "User email is private: never put it in requests to external services"
+  user_setup: "MacBook Pro M2, 16 GB RAM; VM auto-sized to 4 vCPU / 8 GB; builds with Xcode 26, Homebrew, rustup, OrbStack"
+  commit_rules:
+    - "End commit messages with: 'Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>' and 'Claude-Session: https://claude.ai/code/session_01GcPQsYA72k5nkSRaJe9LXz'"
+    - "No model identifiers in commits, PRs or code"
+    - "Never commit .claude/worktrees or guest/progress-agent/target (untracked files under guest/ change the layer build receipts)"
+  github_access: "GitHub MCP tools are retired in this environment; use 'gh api' REST (GraphQL/porcelain refused)"
+  ci_notes:
+    - "GitHub Actions on the fork was found disabled on 2026-11-10 (cause unknown); the user re-enabled it in repo Settings > Actions"
+    - "Pushes to main touching guest/ host/ scripts/ trigger app-build.yml, which downloads ~4.4 GB of rootfs chunks from Valve's CDN per run"
+    - "Job logs are not downloadable through the agent proxy (blob.core.windows.net blocked); read them through an API tool that returns content"
+  known_residual_risks:
+    - "Programs on the Mac (Finder, Mac games) still follow symlinks SteamOS creates inside a shared folder (documented in READMEs)"
+    - "LAN filter relies on IPv6Address.interface for link-local scope; if absent, any LAN interface with that prefix admits the address (untested on real network)"
+  lost_with_old_container:
+    - "Draft upstream issue texts (scratchpad upstream-issues.md) were never posted or committed and are gone; recreate only if the user asks"
+    - "CI watch helper scripts (watch.sh, jobs.py) lived in the old scratchpad and are gone"
