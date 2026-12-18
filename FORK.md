@@ -132,7 +132,8 @@ cp -R "work/out/FX Steam Launcher.app" /Applications/
 - **預設值（與 upstream 不同或值得知道的）**：
   - crash report：關閉。
   - SSH：關閉（Settings → Advanced 可開啟）。
-  - 分享遊戲統計：關閉；關閉時 Games 分頁也不會向統計服務查詢推薦設定。
+  - 分享遊戲統計：關閉。Games 分頁不會自動查詢推薦設定；只有按 **Get Recommendation** 或 **Retry** 時，
+    才會把該遊戲的 Steam App ID 和這台 Mac 的記憶體、GPU 核心數、效能核心數送到統計服務（分享關閉時也一樣）。
   - LAN Remote Play：關閉；開啟時只在 Mac 的區域網路位址上接受連線。
 - **更新通知**：自己 build 的版本只會提示 upstream 有新版，不會自動安裝。視窗的按鈕是 **View Release**，
   只會打開 upstream 的 release 頁面，不會下載 DMG。要更新請依第 8 節重新 build，不要安裝 upstream 的 DMG
