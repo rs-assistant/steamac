@@ -32,9 +32,7 @@ concurrency:
 
 jobs:
   host:
-    # Temporarily macos-15: no macos-26 arm64 runner was acquired on 2026-12-16 (capacity).
-    # Switch back to macos-26 once those are available again.
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd   # v5.0.1
