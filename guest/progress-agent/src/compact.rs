@@ -221,7 +221,7 @@ mod tests {
 
     #[test]
     fn non_file_request_paths_are_cleared() {
-        let base = std::env::temp_dir().join(format!("fx-compact-test-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("fx-compact-clear-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let dir = base.join("req-dir");
